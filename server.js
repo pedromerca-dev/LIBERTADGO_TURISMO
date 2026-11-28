@@ -47600,8 +47600,9 @@ var init_placeRepository = __esm({
       }
       async listPlaces(filters) {
         let result = Array.from(this.places.values());
-        if (filters?.search) {
-          const q = filters.search.toLowerCase().trim();
+        const trimmedSearch = filters?.search?.trim();
+        if (trimmedSearch) {
+          const q = trimmedSearch.toLowerCase();
           result = result.filter(
             (p) => p.name.toLowerCase().includes(q) || p.address.toLowerCase().includes(q) || p.localityName.toLowerCase().includes(q) || p.category.toLowerCase().includes(q) || p.id.toLowerCase().includes(q) || p.tags.some((t) => t.toLowerCase().includes(q))
           );
@@ -47661,7 +47662,7 @@ var init_placeRepository = __esm({
       }
       async createPlace(data, adminUserId, adminName) {
         const id = data.id || `place_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`;
-        const baseSlug = (data.name || "nuevo-lugar").toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/(^-|-$)/g, "");
+        const baseSlug = (data.name || "nuevo-lugar").normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/(^-|-$)/g, "") || "nuevo-lugar";
         let slug = baseSlug;
         let counter = 1;
         while (Array.from(this.places.values()).some((p) => p.slug === slug)) {
@@ -48050,6 +48051,18 @@ var init_placeRepository = __esm({
           );
         }
         return result.filter((p) => isWithinLaLibertad(p.coordinates));
+      }
+      async getPublicPlacesPage(filters, page, limit) {
+        const places = (await this.getPublicPlaces(filters)).sort((left, right) => {
+          if (left.name !== right.name) return left.name < right.name ? -1 : 1;
+          if (left.id !== right.id) return left.id < right.id ? -1 : 1;
+          return 0;
+        });
+        const startIndex = (page - 1) * limit;
+        return {
+          places: places.slice(startIndex, startIndex + limit),
+          total: places.length
+        };
       }
     };
     placeRepositoryInstance = null;
@@ -49936,6 +49949,7 @@ var init_postgresPlaceRepository = __esm({
   "src/server/repositories/postgresPlaceRepository.ts"() {
     init_initialPlaces();
     init_geoBoundary();
+    init_geo();
     PostgresPlaceRepository = class {
       constructor(pool) {
         this.pool = pool;
@@ -50154,14 +50168,20 @@ var init_postgresPlaceRepository = __esm({
         const conditions = [];
         const values = [];
         let idx = 1;
-        if (filters?.search) {
-          const q = `%${filters.search.toLowerCase().trim()}%`;
+        const trimmedSearch = filters?.search?.trim();
+        if (trimmedSearch) {
+          const q = `%${trimmedSearch.toLowerCase()}%`;
           conditions.push(`(
         LOWER(name) LIKE $${idx} OR
         LOWER(address) LIKE $${idx} OR
         LOWER(locality_name) LIKE $${idx} OR
         LOWER(category) LIKE $${idx} OR
-        LOWER(id) LIKE $${idx}
+        LOWER(id) LIKE $${idx} OR
+        EXISTS (
+          SELECT 1
+          FROM unnest(COALESCE(tags, ARRAY[]::text[])) AS tag
+          WHERE LOWER(tag) LIKE $${idx}
+        )
       )`);
           values.push(q);
           idx++;
@@ -50210,22 +50230,29 @@ var init_postgresPlaceRepository = __esm({
       LIMIT $${idx} OFFSET $${idx + 1}
     `;
         const dataRes = await this.pool.query(dataQuery, [...values, limit, offset]);
-        const places = [];
-        for (const row of dataRes.rows) {
+        const placeIds = dataRes.rows.map((row) => row.id);
+        const imagesByPlaceId = /* @__PURE__ */ new Map();
+        if (placeIds.length > 0) {
           const imgRes = await this.pool.query(
-            "SELECT * FROM place_images WHERE place_id = $1 ORDER BY order_index ASC",
-            [row.id]
+            "SELECT * FROM place_images WHERE place_id = ANY($1::text[]) ORDER BY order_index ASC",
+            [placeIds]
           );
-          const images = imgRes.rows.map((img) => ({
-            id: img.id,
-            url: img.url,
-            caption: img.caption || void 0,
-            author: img.author || void 0,
-            license: img.license || void 0,
-            isCover: Boolean(img.is_cover)
-          }));
-          places.push(this.mapRowToPlace(row, images));
+          for (const img of imgRes.rows) {
+            const list = imagesByPlaceId.get(img.place_id) || [];
+            list.push({
+              id: img.id,
+              url: img.url,
+              caption: img.caption || void 0,
+              author: img.author || void 0,
+              license: img.license || void 0,
+              isCover: Boolean(img.is_cover)
+            });
+            imagesByPlaceId.set(img.place_id, list);
+          }
         }
+        const places = dataRes.rows.map(
+          (row) => this.mapRowToPlace(row, imagesByPlaceId.get(row.id) || [])
+        );
         return {
           places,
           total,
@@ -50285,7 +50312,7 @@ var init_postgresPlaceRepository = __esm({
         try {
           await client.query("BEGIN");
           const id = data.id || `place_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`;
-          const baseSlug = (data.name || "nuevo-lugar").toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/(^-|-$)/g, "");
+          const baseSlug = (data.name || "nuevo-lugar").normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/(^-|-$)/g, "") || "nuevo-lugar";
           let slug = baseSlug;
           let counter = 1;
           while (true) {
@@ -50855,44 +50882,96 @@ var init_postgresPlaceRepository = __esm({
         return this.getPublicPlacesAsync(filters);
       }
       async getPublicPlacesAsync(filters) {
-        const conditions = ["status = 'PUBLISHED'"];
+        const result = await this.queryPublicPlaces(filters);
+        return result.places;
+      }
+      async getPublicPlacesPage(filters, page, limit) {
+        return this.queryPublicPlaces(filters, { page, limit });
+      }
+      async queryPublicPlaces(filters, pagination) {
+        const conditions = ["p.status = 'PUBLISHED'"];
         const values = [];
         let idx = 1;
+        conditions.push(`p.latitude BETWEEN $${idx} AND $${idx + 1}`);
+        values.push(LA_LIBERTAD_BOUNDS.minLat, LA_LIBERTAD_BOUNDS.maxLat);
+        idx += 2;
+        conditions.push(`p.longitude BETWEEN $${idx} AND $${idx + 1}`);
+        values.push(LA_LIBERTAD_BOUNDS.minLng, LA_LIBERTAD_BOUNDS.maxLng);
+        idx += 2;
         if (filters?.localityId && filters.localityId !== "todas") {
-          conditions.push(`LOWER(locality_id) = $${idx}`);
+          conditions.push(`LOWER(p.locality_id) = $${idx}`);
           values.push(filters.localityId.toLowerCase().trim());
           idx++;
         }
         if (filters?.category && filters.category !== "todas") {
-          conditions.push(`LOWER(category) = $${idx}`);
+          conditions.push(`(
+        LOWER(p.category) = $${idx} OR
+        LOWER(COALESCE(p.subcategory, '')) LIKE '%' || $${idx} || '%'
+      )`);
           values.push(filters.category.toLowerCase().trim());
           idx++;
         }
         if (filters?.search) {
           const q = `%${filters.search.toLowerCase().trim()}%`;
           conditions.push(`(
-        LOWER(name) LIKE $${idx} OR
-        LOWER(address) LIKE $${idx} OR
-        LOWER(short_description) LIKE $${idx}
+        LOWER(p.name) LIKE $${idx} OR
+        LOWER(p.address) LIKE $${idx} OR
+        LOWER(p.short_description) LIKE $${idx} OR
+        EXISTS (
+          SELECT 1
+          FROM unnest(COALESCE(p.tags, ARRAY[]::TEXT[])) AS place_tag(tag)
+          WHERE LOWER(place_tag.tag) LIKE $${idx}
+        )
       )`);
           values.push(q);
           idx++;
         }
+        const queryValues = [...values];
+        const paginationSql = pagination ? `LIMIT $${idx} OFFSET $${idx + 1}` : "";
+        const totalCountSql = pagination ? "COUNT(*) OVER() AS total_count," : "";
+        if (pagination) {
+          queryValues.push(pagination.limit, (pagination.page - 1) * pagination.limit);
+        }
         const query = `
       SELECT p.*,
-        COALESCE(json_agg(DISTINCT img.*) FILTER (WHERE img.id IS NOT NULL), '[]') as images_json,
-        COALESCE(json_agg(DISTINCT src.*) FILTER (WHERE src.id IS NOT NULL), '[]') as sources_json,
-        COALESCE(json_agg(DISTINCT hrs.*) FILTER (WHERE hrs.id IS NOT NULL), '[]') as hours_json
+        ${totalCountSql}
+        COALESCE(img.images_json, '[]') as images_json,
+        COALESCE(src.sources_json, '[]') as sources_json,
+        COALESCE(hrs.hours_json, '[]') as hours_json
       FROM places p
-      LEFT JOIN place_images img ON img.place_id = p.id
-      LEFT JOIN place_sources src ON src.place_id = p.id
-      LEFT JOIN place_opening_hours hrs ON hrs.place_id = p.id
+      LEFT JOIN LATERAL (
+        SELECT json_agg(to_jsonb(img) ORDER BY img.id) as images_json
+        FROM place_images img
+        WHERE img.place_id = p.id
+      ) img ON TRUE
+      LEFT JOIN LATERAL (
+        SELECT json_agg(to_jsonb(src) ORDER BY src.source_id) as sources_json
+        FROM place_sources src
+        WHERE src.place_id = p.id
+      ) src ON TRUE
+      LEFT JOIN LATERAL (
+        SELECT json_agg(to_jsonb(hrs) ORDER BY hrs.day_of_week) as hours_json
+        FROM place_opening_hours hrs
+        WHERE hrs.place_id = p.id
+      ) hrs ON TRUE
       WHERE ${conditions.join(" AND ")}
-      GROUP BY p.id
-      ORDER BY p.name ASC
+      ORDER BY p.name COLLATE "C" ASC, p.id COLLATE "C" ASC
+      ${paginationSql}
     `;
-        const res = await this.pool.query(query, values);
-        return res.rows.map((row) => {
+        const res = await this.pool.query(query, queryValues);
+        let total = res.rows.length;
+        if (pagination) {
+          if (res.rows.length > 0) {
+            total = Number(res.rows[0].total_count);
+          } else {
+            const countRes = await this.pool.query(
+              `SELECT COUNT(*) AS total FROM places p WHERE ${conditions.join(" AND ")}`,
+              values
+            );
+            total = Number(countRes.rows[0].total);
+          }
+        }
+        const places = res.rows.map((row) => {
           const images = (row.images_json || []).map((img) => ({
             id: img.id,
             url: img.url,
@@ -50916,6 +50995,7 @@ var init_postgresPlaceRepository = __esm({
           }));
           return this.mapRowToPlace(row, images, sources, hours);
         }).filter((p) => isWithinLaLibertad(p.coordinates));
+        return { places, total };
       }
     };
   }
@@ -51368,7 +51448,7 @@ import path2 from "path";
 import { fileURLToPath as fileURLToPath2 } from "url";
 
 // src/server/routes.ts
-import { Router as Router4 } from "express";
+import { Router as Router5 } from "express";
 
 // src/server/repository.ts
 init_initialPlaces();
@@ -51757,6 +51837,9 @@ var CatalogRepository = class {
   async getPlaces(filters) {
     return await getPlaceRepository().getPublicPlaces(filters);
   }
+  async getPlacesPage(filters, page, limit) {
+    return getPlaceRepository().getPublicPlacesPage(filters, page, limit);
+  }
   async getPlaceById(id) {
     const place = await getPlaceRepository().getPlaceById(id);
     if (!place || !isWithinLaLibertad(place.coordinates)) return void 0;
@@ -52131,6 +52214,13 @@ var safeHttpsUrlSchema = z.string().trim().url("URL inv\xE1lida").max(500).refin
     return false;
   }
 }, { message: "La URL debe usar protocolo HTTP o HTTPS" });
+var CampaignPrizeSchema = z.object({
+  position: z.union([z.literal(1), z.literal(2), z.literal(3)]),
+  title: z.string().trim().min(1).max(120),
+  badge: z.string().trim().min(1).max(80),
+  cashPEN: z.number().nonnegative(),
+  perks: z.array(z.string().trim().max(200)).max(10)
+});
 var CreateCampaignSchema = z.object({
   title: z.string().trim().min(3, "El t\xEDtulo debe tener al menos 3 caracteres").max(120),
   businessName: z.string().trim().min(2, "El nombre del local es obligatorio").max(100),
@@ -52142,12 +52232,20 @@ var CreateCampaignSchema = z.object({
   videoBrief: z.string().trim().max(1e3).optional(),
   requirements: z.array(z.string().trim().max(200)).max(10).optional(),
   hashtags: z.array(z.string().trim().max(50)).max(10).optional(),
-  prizes: z.unknown().optional()
+  prizes: z.object({
+    first: CampaignPrizeSchema,
+    second: CampaignPrizeSchema,
+    third: CampaignPrizeSchema
+  }).optional()
 });
 var CreateSubmissionSchema = z.object({
   creatorName: z.string().trim().min(2, "Nombre del creador obligatorio").max(80),
   creatorHandle: z.string().trim().max(60).optional(),
-  platform: z.enum(["tiktok", "instagram", "youtube"]).optional(),
+  platform: z.enum(["tiktok", "reels", "shorts", "instagram", "youtube"]).transform((val) => {
+    if (val === "instagram") return "reels";
+    if (val === "youtube") return "shorts";
+    return val;
+  }).optional(),
   videoUrl: allowedVideoUrlSchema,
   title: z.string().trim().min(2, "T\xEDtulo obligatorio").max(150),
   caption: z.string().trim().max(500).optional(),
@@ -52727,12 +52825,15 @@ function csrfProtectionMiddleware(req, res, next) {
   if (origin) {
     try {
       const originUrl = new URL(origin);
-      const expectedHost = req.headers.host;
-      const isDev = process.env.NODE_ENV !== "production";
-      const isLocalOrigin = isDev && (originUrl.hostname === "localhost" || originUrl.hostname === "127.0.0.1");
+      const expectedHost = process.env.NODE_ENV === "production" ? req.headers.host : req.headers["x-forwarded-host"] || req.headers.host;
       if (expectedHost) {
-        const expectedHostName = (Array.isArray(expectedHost) ? expectedHost[0] : expectedHost).split(":")[0];
-        if (originUrl.hostname !== expectedHostName && !isLocalOrigin) {
+        const rawExpectedHost = Array.isArray(expectedHost) ? expectedHost[0] : expectedHost;
+        const expectedHostName = rawExpectedHost.split(",")[0].trim().split(":")[0].toLowerCase();
+        const originHostname = originUrl.hostname.toLowerCase();
+        const isLocalTarget = expectedHostName === "localhost" || expectedHostName === "127.0.0.1";
+        const isLocalOrigin = originHostname === "localhost" || originHostname === "127.0.0.1";
+        const isAllowedOrigin = originHostname === expectedHostName || isLocalTarget && isLocalOrigin;
+        if (!isAllowedOrigin) {
           res.status(403).json({
             success: false,
             error: "Solicitud bloqueada por protecci\xF3n CSRF: encabezado Origin no coincide con el host."
@@ -52913,14 +53014,20 @@ var videoViewDeduplicator = new VideoViewDeduplicator();
 var authRouter = Router();
 var isProduction = process.env.NODE_ENV === "production";
 var COOKIE_NAME = "libertadgo_token";
-var COOKIE_OPTIONS = {
-  httpOnly: true,
-  secure: isProduction,
-  sameSite: "strict",
-  maxAge: 7 * 24 * 60 * 60 * 1e3,
-  // 7 days
-  path: "/"
-};
+function getCookieOptions(req) {
+  const forwardedProto = req.headers["x-forwarded-proto"];
+  const proto = Array.isArray(forwardedProto) ? forwardedProto[0] : forwardedProto;
+  const isHttps = req.secure || proto === "https";
+  const useSecure = isProduction || isHttps;
+  return {
+    httpOnly: true,
+    secure: useSecure,
+    sameSite: useSecure ? "none" : "lax",
+    maxAge: 7 * 24 * 60 * 60 * 1e3,
+    // 7 days
+    path: "/"
+  };
+}
 authRouter.post("/register", authRateLimiter, async (req, res) => {
   const parseResult = RegisterUserSchema.safeParse(req.body);
   if (!parseResult.success) {
@@ -52951,7 +53058,7 @@ authRouter.post("/register", authRateLimiter, async (req, res) => {
       name: newUser.name,
       role: newUser.role
     });
-    res.cookie(COOKIE_NAME, token, COOKIE_OPTIONS);
+    res.cookie(COOKIE_NAME, token, getCookieOptions(req));
     res.status(201).json({
       success: true,
       data: {
@@ -53005,7 +53112,7 @@ authRouter.post("/login", authRateLimiter, async (req, res) => {
       name: user.name,
       role: user.role
     });
-    res.cookie(COOKIE_NAME, token, COOKIE_OPTIONS);
+    res.cookie(COOKIE_NAME, token, getCookieOptions(req));
     res.json({
       success: true,
       data: {
@@ -53025,28 +53132,46 @@ authRouter.post("/login", authRateLimiter, async (req, res) => {
   }
 });
 authRouter.post("/logout", async (req, res) => {
+  const tokensToRevoke = /* @__PURE__ */ new Set();
   const authHeader = req.headers.authorization;
-  let token = null;
   if (authHeader && authHeader.startsWith("Bearer ")) {
-    token = authHeader.substring(7).trim();
-  } else if (req.headers.cookie) {
-    const match = req.headers.cookie.match(/libertadgo_token=([^;]+)/);
-    if (match) token = match[1];
-  } else if (req.body?.token) {
-    token = req.body.token;
+    const bearerToken = authHeader.substring(7).trim();
+    if (bearerToken && bearerToken !== "null" && bearerToken !== "undefined") {
+      tokensToRevoke.add(bearerToken);
+    }
   }
-  if (token) {
+  if (req.headers.cookie) {
+    const match = req.headers.cookie.match(/(?:^|;\s*)libertadgo_token=([^;]+)/);
+    if (match && match[1]) {
+      try {
+        const cookieToken = decodeURIComponent(match[1]).trim();
+        if (cookieToken && cookieToken !== "null" && cookieToken !== "undefined") {
+          tokensToRevoke.add(cookieToken);
+        }
+      } catch {
+        tokensToRevoke.add(match[1].trim());
+      }
+    }
+  }
+  if (typeof req.body?.token === "string") {
+    const bodyToken = req.body.token.trim();
+    if (bodyToken && bodyToken !== "null" && bodyToken !== "undefined") {
+      tokensToRevoke.add(bodyToken);
+    }
+  }
+  for (const token of tokensToRevoke) {
     try {
       await revokeToken(token, req.user?.userId);
     } catch (err) {
       console.warn("[Auth Warning] Error invalidating token:", err);
     }
   }
+  const cookieOpts = getCookieOptions(req);
   res.clearCookie(COOKIE_NAME, {
-    httpOnly: true,
-    secure: isProduction,
-    sameSite: "strict",
-    path: "/"
+    httpOnly: cookieOpts.httpOnly,
+    secure: cookieOpts.secure,
+    sameSite: cookieOpts.sameSite,
+    path: cookieOpts.path
   });
   res.json({ success: true, message: "Sesi\xF3n cerrada correctamente" });
 });
@@ -53706,8 +53831,9 @@ creatorsRouter.get("/places/:placeId/videos", async (req, res) => {
 });
 
 // src/server/adminRoutes.ts
-import express, { Router as Router3 } from "express";
+import express, { Router as Router4 } from "express";
 init_repositories();
+init_placeRepository();
 init_initialPlaces();
 
 // src/server/services/storageService.ts
@@ -53942,9 +54068,902 @@ async function deleteAvatar(avatarUrl) {
   return false;
 }
 
+// src/server/placesSchemas.ts
+init_geo();
+init_geoBoundary();
+import { z as z3 } from "zod";
+
+// src/utils/placeValidation.ts
+init_geo();
+init_geoBoundary();
+var PLACE_CATEGORIES = [
+  "atractivos",
+  "arqueologia",
+  "gastronomia",
+  "restaurantes",
+  "playas",
+  "museos",
+  "cultura",
+  "naturaleza",
+  "hoteles",
+  "actividades"
+];
+var PLACE_STATUSES = [
+  "DRAFT",
+  "FLAGGED",
+  "PUBLISHED",
+  "ARCHIVED"
+];
+var PLACE_VERIFICATION_LEVELS = [
+  "unverified",
+  "community",
+  "official_mincetur",
+  "partner_verified"
+];
+var PLACE_FIELD_LIMITS = {
+  nameMinLength: 2,
+  addressMinLength: 3,
+  shortDescriptionMinLength: 5,
+  maxTextLength: 5e3,
+  changeSummaryMaxLength: 500,
+  minDurationMinutes: 5,
+  minSafetyScore: 0,
+  maxSafetyScore: 100
+};
+var PLACE_FIELD_LABELS = {
+  name: "Nombre Oficial",
+  category: "Categor\xEDa Tur\xEDstica",
+  subcategory: "Subcategor\xEDa",
+  localityId: "Localidad (La Libertad)",
+  localityName: "Nombre de localidad",
+  address: "Direcci\xF3n F\xEDsica",
+  coordinates: "Coordenadas GPS",
+  "coordinates.lat": "Latitud",
+  "coordinates.lng": "Longitud",
+  shortDescription: "Descripci\xF3n Corta",
+  fullDescription: "Descripci\xF3n Completa",
+  phone: "Tel\xE9fono",
+  email: "Correo Electr\xF3nico",
+  website: "Sitio Web Oficial",
+  mapsUrl: "Enlace de Google Maps",
+  priceLevel: "Nivel de Precios",
+  recommendedDurationMinutes: "Tiempo de Visita Recomendado",
+  safetyScore: "\xCDndice de Seguridad Territorial",
+  status: "Estado en el Cat\xE1logo",
+  images: "Im\xE1genes",
+  tags: "Etiquetas",
+  verification: "Verificaci\xF3n",
+  "verification.notes": "Notas de Verificaci\xF3n",
+  changeSummary: "Resumen de Cambio"
+};
+var VALID_LOCALITY_ID_SET = new Set(LA_LIBERTAD_LOCALITIES.map((locality) => locality.id));
+var VALID_CATEGORY_SET = new Set(PLACE_CATEGORIES);
+var VALID_STATUS_SET = new Set(PLACE_STATUSES);
+function isValidLocalityId(localityId) {
+  return VALID_LOCALITY_ID_SET.has(localityId.trim().toLowerCase());
+}
+function normalizeOptionalString(value) {
+  if (value === void 0 || value === null) return void 0;
+  if (typeof value !== "string") return value;
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : void 0;
+}
+function normalizeOptionalNumber(value) {
+  if (value === void 0 || value === null) return void 0;
+  if (typeof value === "string" && value.trim() === "") return void 0;
+  return value;
+}
+function getPlaceFieldLabel(field) {
+  if (PLACE_FIELD_LABELS[field]) return PLACE_FIELD_LABELS[field];
+  const baseField = field.split(".")[0];
+  return PLACE_FIELD_LABELS[baseField] || field || "Formulario";
+}
+function formatPlaceValidationIssues(issues) {
+  if (!issues || issues.length === 0) return "Revisa los campos indicados.";
+  return issues.map((issue) => {
+    const label = getPlaceFieldLabel(issue.field);
+    return issue.field ? `${label}: ${issue.message}` : issue.message;
+  }).join(" | ");
+}
+
+// src/server/placesSchemas.ts
+var validLocalityIds2 = new Set(LA_LIBERTAD_LOCALITIES.map((locality) => locality.id));
+var requiredText = (label, minLength, requiredMessage) => z3.preprocess(
+  (val) => {
+    if (val === void 0 || val === null) return "";
+    return typeof val === "string" ? val.trim() : val;
+  },
+  z3.string({ message: `${label} debe ser un texto v\xE1lido` }).min(1, requiredMessage).min(minLength, `${label} debe tener al menos ${minLength} caracteres`).max(PLACE_FIELD_LIMITS.maxTextLength, `${label} es demasiado largo`)
+);
+var optionalText = (label, maxLength = PLACE_FIELD_LIMITS.maxTextLength) => z3.preprocess(
+  normalizeOptionalString,
+  z3.string({ message: `${label} debe ser un texto v\xE1lido` }).max(maxLength, `${label} es demasiado largo`).optional()
+);
+var PlaceCoordinatesSchema = z3.object(
+  {
+    lat: z3.number({ message: "La latitud debe ser num\xE9rica" }).finite("La latitud debe ser num\xE9rica").min(-90).max(90),
+    lng: z3.number({ message: "La longitud debe ser num\xE9rica" }).finite("La longitud debe ser num\xE9rica").min(-180).max(180)
+  },
+  { message: "Las coordenadas GPS son obligatorias" }
+).refine(isWithinLaLibertad, {
+  message: "Las coordenadas deben estar dentro del departamento de La Libertad, Per\xFA"
+});
+var PlaceImageSchema = z3.object({
+  id: optionalText("El identificador de la imagen", 200),
+  url: z3.string({ message: "La URL de la imagen es obligatoria" }).trim().url("La URL de la imagen no es v\xE1lida"),
+  caption: optionalText("El pie de foto", 500),
+  author: optionalText("El autor de la imagen", 200),
+  license: optionalText("La licencia de la imagen", 200),
+  isCover: z3.boolean().default(false)
+});
+var PlaceOpeningHourSchema = z3.object({
+  dayOfWeek: z3.number().int().min(0).max(6),
+  openTime: z3.string().trim(),
+  closeTime: z3.string().trim(),
+  isClosed: z3.boolean().default(false)
+});
+var PlaceSourceSchema = z3.object({
+  placeId: optionalText("El ID de lugar en fuente", 200),
+  sourceId: requiredText("El identificador de fuente", 1, "El identificador de fuente es obligatorio"),
+  externalId: requiredText("El identificador externo", 1, "El identificador externo es obligatorio"),
+  rawDataRef: optionalText("La referencia de datos crudos", 500),
+  lastSyncedAt: optionalText("La fecha de \xFAltima sincronizaci\xF3n", 100)
+});
+var PlaceVerificationSchema = z3.object({
+  isVerified: z3.boolean(),
+  verificationLevel: z3.enum(PLACE_VERIFICATION_LEVELS),
+  verifiedBy: optionalText("Verificado por", 200),
+  verifiedAt: optionalText("Fecha de verificaci\xF3n", 100),
+  notes: optionalText("Notas de verificaci\xF3n", 1e3)
+});
+var statusEnumSchema = z3.preprocess(
+  (val) => {
+    const normalized = normalizeOptionalString(val);
+    return typeof normalized === "string" ? normalized.toUpperCase() : normalized;
+  },
+  z3.enum(PLACE_STATUSES, { message: "Estado del cat\xE1logo inv\xE1lido" })
+);
+var basePlaceFields = {
+  name: requiredText("El nombre", PLACE_FIELD_LIMITS.nameMinLength, "El nombre es obligatorio"),
+  category: z3.preprocess(
+    (val) => {
+      const normalized = normalizeOptionalString(val);
+      return typeof normalized === "string" ? normalized.toLowerCase() : normalized;
+    },
+    z3.enum(PLACE_CATEGORIES, { message: "La categor\xEDa tur\xEDstica es obligatoria y debe ser v\xE1lida" })
+  ),
+  subcategory: optionalText("La subcategor\xEDa", 200),
+  localityId: z3.preprocess(
+    (val) => {
+      if (val === void 0 || val === null) return "";
+      return typeof val === "string" ? val.trim().toLowerCase() : val;
+    },
+    z3.string({ message: "La localidad es obligatoria" }).min(1, "La localidad es obligatoria").refine((id) => isValidLocalityId(id), "Selecciona una localidad v\xE1lida de La Libertad")
+  ),
+  localityName: optionalText("El nombre de localidad", 200),
+  address: requiredText("La direcci\xF3n", PLACE_FIELD_LIMITS.addressMinLength, "La direcci\xF3n f\xEDsica es obligatoria"),
+  coordinates: PlaceCoordinatesSchema,
+  geohash: optionalText("El geohash", 64),
+  shortDescription: requiredText(
+    "La descripci\xF3n corta",
+    PLACE_FIELD_LIMITS.shortDescriptionMinLength,
+    "La descripci\xF3n corta es obligatoria"
+  ),
+  fullDescription: optionalText("La descripci\xF3n completa"),
+  phone: optionalText("El tel\xE9fono", 100),
+  email: z3.preprocess(
+    normalizeOptionalString,
+    z3.string({ message: "El correo electr\xF3nico debe ser texto" }).email("El correo electr\xF3nico no es v\xE1lido").optional()
+  ),
+  website: z3.preprocess(
+    normalizeOptionalString,
+    z3.string({ message: "El sitio web debe ser texto" }).url("La URL del sitio web no es v\xE1lida").optional()
+  ),
+  mapsUrl: z3.preprocess(
+    normalizeOptionalString,
+    z3.string({ message: "El enlace de Maps debe ser texto" }).url("El enlace de Google Maps no es v\xE1lida").optional()
+  ),
+  googlePlaceId: optionalText("El identificador de Google Place", 200),
+  priceLevel: z3.preprocess(
+    normalizeOptionalNumber,
+    z3.union([z3.literal(1), z3.literal(2), z3.literal(3), z3.literal(4)], {
+      message: "El nivel de precios debe ser 1, 2, 3 o 4"
+    }).optional()
+  ),
+  rating: z3.preprocess(
+    normalizeOptionalNumber,
+    z3.number({ message: "La calificaci\xF3n debe ser num\xE9rica" }).min(0).max(5).optional()
+  ),
+  reviewsCount: z3.preprocess(
+    normalizeOptionalNumber,
+    z3.number({ message: "El conteo de rese\xF1as debe ser num\xE9rico" }).int().nonnegative().optional()
+  ),
+  images: z3.array(PlaceImageSchema).optional(),
+  openingHours: z3.array(PlaceOpeningHourSchema).optional(),
+  verification: PlaceVerificationSchema.optional(),
+  sources: z3.array(PlaceSourceSchema).optional(),
+  tags: z3.preprocess(
+    (val) => {
+      if (val === null) return void 0;
+      if (!Array.isArray(val)) return val;
+      return val.map((item) => typeof item === "string" ? item.trim() : item).filter((item) => item !== "");
+    },
+    z3.array(z3.string().min(1, "Las etiquetas no pueden estar vac\xEDas")).optional()
+  ),
+  recommendedDurationMinutes: z3.preprocess(
+    normalizeOptionalNumber,
+    z3.number({ message: "El tiempo de visita debe ser num\xE9rico" }).int("El tiempo de visita debe ser un n\xFAmero entero").min(PLACE_FIELD_LIMITS.minDurationMinutes, "La duraci\xF3n recomendada debe ser de al menos 5 minutos").optional()
+  ),
+  safetyScore: z3.preprocess(
+    normalizeOptionalNumber,
+    z3.number({ message: "El \xEDndice de seguridad debe ser num\xE9rico" }).min(PLACE_FIELD_LIMITS.minSafetyScore, "El \xEDndice de seguridad debe estar entre 0 y 100").max(PLACE_FIELD_LIMITS.maxSafetyScore, "El \xEDndice de seguridad debe estar entre 0 y 100").optional()
+  ),
+  changeSummary: optionalText("El resumen de cambio", PLACE_FIELD_LIMITS.changeSummaryMaxLength)
+};
+var CreatePlaceSchema = z3.object({
+  ...basePlaceFields,
+  status: statusEnumSchema.default("PUBLISHED")
+}).strict();
+var UpdatePlaceSchema = z3.object({
+  ...basePlaceFields,
+  status: statusEnumSchema
+}).partial().strict();
+var UpdatePlaceStatusSchema = z3.object({
+  status: z3.enum(PLACE_STATUSES),
+  reason: optionalText("El motivo", PLACE_FIELD_LIMITS.changeSummaryMaxLength)
+}).strict();
+var VerifyPlaceSchema = z3.object({
+  isVerified: z3.boolean(),
+  verificationLevel: z3.enum(["unverified", "community", "official_mincetur", "partner_verified"]),
+  notes: z3.string().trim().optional()
+});
+var MergeDuplicatesSchema = z3.object({
+  primaryId: z3.string().trim().min(1, "primaryId es obligatorio"),
+  duplicateIds: z3.array(z3.string().trim().min(1)).min(1, "Debe proporcionar al menos un ID duplicado")
+});
+var VALID_CATEGORIES = [
+  "restaurantes",
+  "gastronomia",
+  "atractivos",
+  "arqueologia",
+  "playas",
+  "museos",
+  "cultura",
+  "naturaleza",
+  "hoteles",
+  "actividades"
+];
+var VALID_STATUSES = ["ALL", "DRAFT", "FLAGGED", "PUBLISHED", "ARCHIVED"];
+var VALID_SORT_FIELDS = ["name", "updatedAt", "createdAt", "rating", "reviewsCount"];
+var normalizeOptionalQueryValue = (val) => {
+  const single = Array.isArray(val) ? val[0] : val;
+  if (single === void 0 || single === null) return void 0;
+  if (typeof single !== "string") return String(single);
+  const trimmed = single.trim();
+  if (!trimmed || trimmed === "undefined" || trimmed === "null") return void 0;
+  return trimmed;
+};
+var parseStrictPositiveInt = (fieldLabel, defaultValue, maxValue) => z3.preprocess(normalizeOptionalQueryValue, z3.string().optional()).transform((val, ctx) => {
+  if (val === void 0) return defaultValue;
+  if (!/^-?\d+$/.test(val)) {
+    ctx.addIssue({
+      code: z3.ZodIssueCode.custom,
+      message: `${fieldLabel} debe ser un n\xFAmero entero v\xE1lido`
+    });
+    return z3.NEVER;
+  }
+  const num = Number(val);
+  if (!Number.isInteger(num) || num < 1 || num > maxValue) {
+    ctx.addIssue({
+      code: z3.ZodIssueCode.custom,
+      message: `${fieldLabel} debe estar entre 1 y ${maxValue}`
+    });
+    return z3.NEVER;
+  }
+  return num;
+});
+var ListPlacesQuerySchema = z3.object({
+  search: z3.preprocess(
+    normalizeOptionalQueryValue,
+    z3.string().max(200, "El t\xE9rmino de b\xFAsqueda es demasiado largo").optional()
+  ),
+  status: z3.preprocess(
+    (val) => {
+      const normalized = normalizeOptionalQueryValue(val);
+      return normalized ? normalized.toUpperCase() : void 0;
+    },
+    z3.enum(VALID_STATUSES, { message: "Estado de filtro inv\xE1lido" }).default("ALL")
+  ),
+  category: z3.preprocess(
+    (val) => {
+      const normalized = normalizeOptionalQueryValue(val);
+      if (!normalized) return void 0;
+      const lower = normalized.toLowerCase();
+      return lower === "all" ? "todas" : lower;
+    },
+    z3.enum(["todas", ...VALID_CATEGORIES], { message: "Categor\xEDa de filtro inv\xE1lida" }).default("todas")
+  ),
+  localityId: z3.preprocess(
+    (val) => {
+      const normalized = normalizeOptionalQueryValue(val);
+      if (!normalized) return void 0;
+      const lower = normalized.toLowerCase();
+      return lower === "all" ? "todas" : lower;
+    },
+    z3.string().refine((id) => id === "todas" || validLocalityIds2.has(id), "Localidad de filtro inv\xE1lida").default("todas")
+  ),
+  isVerified: z3.preprocess(
+    (val) => {
+      const normalized = normalizeOptionalQueryValue(val);
+      if (!normalized) return void 0;
+      const lower = normalized.toLowerCase();
+      if (lower === "all") return "ALL";
+      return lower;
+    },
+    z3.enum(["ALL", "true", "false"], { message: "El filtro de verificaci\xF3n debe ser ALL, true o false" }).default("ALL")
+  ).transform((val) => {
+    if (val === "true") return true;
+    if (val === "false") return false;
+    return "ALL";
+  }),
+  page: parseStrictPositiveInt("page", 1, 1e4),
+  limit: parseStrictPositiveInt("limit", 20, 100),
+  sortBy: z3.preprocess(
+    normalizeOptionalQueryValue,
+    z3.enum(VALID_SORT_FIELDS, { message: "Campo de ordenamiento inv\xE1lido" }).default("updatedAt")
+  ),
+  sortOrder: z3.preprocess(
+    (val) => {
+      const normalized = normalizeOptionalQueryValue(val);
+      return normalized ? normalized.toLowerCase() : void 0;
+    },
+    z3.enum(["asc", "desc"], { message: "Orden inv\xE1lido (asc o desc)" }).default("desc")
+  )
+});
+
+// src/server/adminPlacesRoutes.ts
+init_geo();
+import { Router as Router3 } from "express";
+init_placeRepository();
+var placesRouter = Router3();
+placesRouter.use(requireAuth, requireAdmin);
+var validationResponse = (res, error) => {
+  const details = error.issues.map((issue) => {
+    const pathField = issue.path.map(String).join(".");
+    const field = pathField || (Array.isArray(issue.keys) && issue.keys.length > 0 ? issue.keys.join(", ") : "payload");
+    return { field, message: issue.message };
+  });
+  res.status(400).json({
+    success: false,
+    error: `Revisa los campos indicados: ${formatPlaceValidationIssues(details)}`,
+    details
+  });
+};
+placesRouter.get("/", async (req, res) => {
+  const parsed = ListPlacesQuerySchema.safeParse(req.query);
+  if (!parsed.success) {
+    validationResponse(res, parsed.error);
+    return;
+  }
+  try {
+    const { search, status, category, localityId, isVerified, page, limit, sortBy, sortOrder } = parsed.data;
+    const result = await getPlaceRepository().listPlaces({
+      search,
+      status,
+      category,
+      localityId,
+      isVerified,
+      page,
+      limit,
+      sortBy,
+      sortOrder
+    });
+    res.json({ success: true, data: result.places, total: result.total, page: result.page, totalPages: result.totalPages });
+  } catch (error) {
+    console.error("[Admin Places] Error listing places:", error);
+    res.status(500).json({ success: false, error: "Error al consultar lugares" });
+  }
+});
+placesRouter.get("/:id/history", async (req, res) => {
+  try {
+    res.json({ success: true, data: await getPlaceRepository().getAuditLogs(req.params.id, 50) });
+  } catch (error) {
+    console.error("[Admin Places] Error getting place history:", error);
+    res.status(500).json({ success: false, error: "Error al consultar el historial del lugar" });
+  }
+});
+placesRouter.post("/", async (req, res) => {
+  if (!req.user) {
+    res.status(401).json({ success: false, error: "Autenticaci\xF3n requerida" });
+    return;
+  }
+  const parsed = CreatePlaceSchema.safeParse(req.body ?? {});
+  if (!parsed.success) {
+    validationResponse(res, parsed.error);
+    return;
+  }
+  try {
+    const locality = LA_LIBERTAD_LOCALITIES.find((item) => item.id === parsed.data.localityId);
+    if (!locality) {
+      res.status(400).json({
+        success: false,
+        error: "Localidad (La Libertad): Selecciona una localidad v\xE1lida de La Libertad.",
+        details: [{ field: "localityId", message: "La localidad seleccionada no existe." }]
+      });
+      return;
+    }
+    const { changeSummary: _changeSummary, ...fields } = parsed.data;
+    const data = { ...fields, localityName: locality.name };
+    const place = await getPlaceRepository().createPlace(data, req.user.userId, req.user.name);
+    res.status(201).json({ success: true, data: place, message: "Lugar creado correctamente" });
+  } catch (error) {
+    console.error("[Admin Places] Error creating place:", error);
+    res.status(500).json({ success: false, error: "Error al guardar el lugar" });
+  }
+});
+placesRouter.put("/:id", async (req, res) => {
+  if (!req.user) {
+    res.status(401).json({ success: false, error: "Autenticaci\xF3n requerida" });
+    return;
+  }
+  const parsed = UpdatePlaceSchema.safeParse(req.body);
+  if (!parsed.success) {
+    validationResponse(res, parsed.error);
+    return;
+  }
+  try {
+    const repo = getPlaceRepository();
+    const existing = await repo.getPlaceById(req.params.id);
+    if (!existing) {
+      res.status(404).json({ success: false, error: "Lugar no encontrado" });
+      return;
+    }
+    const localityId = parsed.data.localityId ?? existing.localityId;
+    const locality = LA_LIBERTAD_LOCALITIES.find((item) => item.id === localityId);
+    if (!locality) {
+      res.status(400).json({ success: false, error: "Selecciona una localidad v\xE1lida de La Libertad.", details: [{ field: "localityId", message: "La localidad seleccionada no existe." }] });
+      return;
+    }
+    const { changeSummary, ...fields } = parsed.data;
+    const updated = await repo.updatePlace(req.params.id, { ...fields, localityName: locality.name }, req.user.userId, req.user.name, changeSummary);
+    if (!updated) {
+      res.status(404).json({ success: false, error: "Lugar no encontrado" });
+      return;
+    }
+    res.json({ success: true, data: updated, message: "Cambios guardados correctamente" });
+  } catch (error) {
+    console.error("[Admin Places] Error updating place:", error);
+    res.status(500).json({ success: false, error: "Error al guardar los cambios del lugar" });
+  }
+});
+placesRouter.patch("/:id/status", async (req, res) => {
+  if (!req.user) {
+    res.status(401).json({ success: false, error: "Autenticaci\xF3n requerida" });
+    return;
+  }
+  const parsed = UpdatePlaceStatusSchema.safeParse(req.body);
+  if (!parsed.success) {
+    validationResponse(res, parsed.error);
+    return;
+  }
+  try {
+    const updated = await getPlaceRepository().updateStatus(req.params.id, parsed.data.status, req.user.userId, req.user.name, parsed.data.reason);
+    if (!updated) {
+      res.status(404).json({ success: false, error: "Lugar no encontrado" });
+      return;
+    }
+    res.json({ success: true, data: updated, message: parsed.data.status === "ARCHIVED" ? "Lugar archivado correctamente" : "Estado del lugar actualizado correctamente" });
+  } catch (error) {
+    console.error("[Admin Places] Error updating place status:", error);
+    res.status(500).json({ success: false, error: "Error al actualizar el estado del lugar" });
+  }
+});
+
 // src/server/adminRoutes.ts
-var adminRouter = Router3();
+var adminRouter = Router4();
 adminRouter.use(requireAuth, requireAdmin);
+adminRouter.use("/places", placesRouter);
+var SHORT_MONTHS_ES = ["Ene", "Feb", "Mar", "Abr", "May", "Jun", "Jul", "Ago", "Sep", "Oct", "Nov", "Dic"];
+var ALL_VIDEO_STATUSES = ["PENDING", "APPROVED", "OBSERVED", "REJECTED", "HIDDEN"];
+var SENSITIVE_AUDIT_KEYS = /* @__PURE__ */ new Set(["passwordHash", "password_hash", "sessionSecret", "session_secret", "password"]);
+function sanitizeAuditValue(value, depth = 0) {
+  if (depth > 4 || value === null || value === void 0) return value ?? null;
+  if (Array.isArray(value)) {
+    return value.map((item) => sanitizeAuditValue(item, depth + 1));
+  }
+  if (typeof value === "object") {
+    const out = {};
+    for (const [k, v] of Object.entries(value)) {
+      if (SENSITIVE_AUDIT_KEYS.has(k)) continue;
+      out[k] = sanitizeAuditValue(v, depth + 1);
+    }
+    return out;
+  }
+  return value;
+}
+function toIsoDate(value) {
+  if (!value) return (/* @__PURE__ */ new Date()).toISOString();
+  const d = value instanceof Date ? value : new Date(String(value));
+  return Number.isNaN(d.getTime()) ? (/* @__PURE__ */ new Date()).toISOString() : d.toISOString();
+}
+async function buildUnifiedAuditEntries(placeRepo, creatorsRepo) {
+  const [placeLogs, creatorLogs, videoLogs, placesResult] = await Promise.all([
+    placeRepo.getAuditLogs("all", 250),
+    creatorsRepo.getCreatorAuditLogs("all", 250),
+    creatorsRepo.getAllModerationLogs(250),
+    placeRepo.listPlaces({ limit: 500 })
+  ]);
+  const placeNamesById = /* @__PURE__ */ new Map();
+  for (const p of INITIAL_PLACES) {
+    placeNamesById.set(p.id, p.name);
+  }
+  for (const p of placesResult.places) {
+    placeNamesById.set(p.id, p.name);
+  }
+  const unified = [];
+  for (const log of placeLogs) {
+    const prevObj = log.previousData && typeof log.previousData === "object" ? log.previousData : null;
+    const newObj = log.newData && typeof log.newData === "object" ? log.newData : null;
+    const entityName = placeNamesById.get(log.placeId) || newObj?.name || prevObj?.name || (log.placeId === "all" ? "Cat\xE1logo Regional" : log.placeId);
+    unified.push({
+      id: `places_${log.id}`,
+      module: "places",
+      entityId: log.placeId,
+      entityName,
+      action: log.action,
+      adminUserId: log.adminUserId || "system",
+      adminName: log.adminName || "Sistema RiyMo",
+      previousStatus: prevObj?.status ?? null,
+      newStatus: newObj?.status ?? null,
+      changeSummary: log.changeSummary,
+      details: sanitizeAuditValue({
+        previousData: log.previousData ?? null,
+        newData: log.newData ?? null
+      }),
+      createdAt: toIsoDate(log.createdAt)
+    });
+  }
+  for (const log of creatorLogs) {
+    const isVisibility = log.action === "VISIBILITY_CHANGE";
+    const prevPublic = log.previousData?.isPublic;
+    const newPublic = log.newData?.isPublic;
+    unified.push({
+      id: `creators_${log.id}`,
+      module: "creators",
+      entityId: log.creatorId,
+      entityName: log.creatorDisplayName ? `${log.creatorDisplayName} (@${log.creatorHandle})` : log.creatorHandle ? `@${log.creatorHandle}` : log.creatorId,
+      action: log.action,
+      adminUserId: log.adminUserId || "system",
+      adminName: log.adminName || "Administrador",
+      previousStatus: isVisibility && typeof prevPublic === "boolean" ? prevPublic ? "P\xFAblico" : "Oculto" : null,
+      newStatus: isVisibility && typeof newPublic === "boolean" ? newPublic ? "P\xFAblico" : "Oculto" : null,
+      changeSummary: log.changeSummary,
+      details: sanitizeAuditValue({
+        creatorHandle: log.creatorHandle,
+        previousData: log.previousData ?? null,
+        newData: log.newData ?? null
+      }),
+      createdAt: toIsoDate(log.createdAt)
+    });
+  }
+  for (const log of videoLogs) {
+    const summaryParts = [];
+    if (log.reason) summaryParts.push(log.reason);
+    if (log.changedFields && log.changedFields.length > 0) {
+      summaryParts.push(`Campos: ${log.changedFields.join(", ")}`);
+    }
+    const changeSummary = summaryParts.join(" \u2022 ") || `Acci\xF3n ${log.action} (${log.previousStatus ? `${log.previousStatus} \u2192 ` : ""}${log.newStatus})`;
+    unified.push({
+      id: `videos_${log.id}`,
+      module: "videos",
+      entityId: log.videoId,
+      entityName: log.videoTitle || log.videoId,
+      action: log.action,
+      adminUserId: log.adminUserId || "system",
+      adminName: log.adminName || "Administrador",
+      previousStatus: log.previousStatus ?? null,
+      newStatus: log.newStatus ?? null,
+      changeSummary,
+      details: sanitizeAuditValue({
+        platform: log.videoPlatform ?? null,
+        internalNotes: log.internalNotes ?? null,
+        changedFields: log.changedFields ?? null
+      }),
+      createdAt: toIsoDate(log.createdAt)
+    });
+  }
+  return unified.sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
+}
+adminRouter.get("/dashboard", async (_req, res) => {
+  const placeRepo = getPlaceRepository();
+  const creatorsRepo = getCreatorsRepository();
+  try {
+    const [placeMetrics, placesResult, allCreators, videoBatches, unifiedAudit] = await Promise.all([
+      placeRepo.getDashboardMetrics(),
+      placeRepo.listPlaces({ limit: 500 }),
+      creatorsRepo.listAllCreators(),
+      Promise.all(ALL_VIDEO_STATUSES.map((status) => creatorsRepo.listModerationQueue(status))),
+      buildUnifiedAuditEntries(placeRepo, creatorsRepo)
+    ]);
+    const allVideos = videoBatches.flat();
+    const videoIds = allVideos.map((v) => v.id);
+    const placesMap = typeof creatorsRepo.getPlacesForVideos === "function" ? await creatorsRepo.getPlacesForVideos(videoIds) : {};
+    const creatorByPlatform = { tiktok: 0, instagram: 0, youtube: 0 };
+    let publicCreators = 0;
+    let hiddenCreators = 0;
+    let verifiedCreators = 0;
+    let totalAudienceFollowers = 0;
+    const topCreators = allCreators.map((c) => {
+      if (c.isPublic) publicCreators++;
+      else hiddenCreators++;
+      if (c.isVerified) verifiedCreators++;
+      if (c.primaryPlatform === "tiktok") creatorByPlatform.tiktok++;
+      else if (c.primaryPlatform === "instagram") creatorByPlatform.instagram++;
+      else if (c.primaryPlatform === "youtube") creatorByPlatform.youtube++;
+      const followers = (Number(c.tiktokFollowers) || 0) + (Number(c.instagramFollowers) || 0) + (Number(c.youtubeSubscribers) || 0);
+      totalAudienceFollowers += followers;
+      return {
+        id: c.id,
+        handle: c.handle,
+        displayName: c.displayName,
+        avatarUrl: c.avatarUrl ?? null,
+        platform: c.primaryPlatform,
+        followers,
+        isVerified: Boolean(c.isVerified),
+        approvedVideos: c.totalApprovedVideos || 0
+      };
+    }).sort((a, b) => b.followers - a.followers || b.approvedVideos - a.approvedVideos).slice(0, 6).map(({ approvedVideos: _ignored, ...rest }) => rest);
+    const videoByPlatform = { tiktok: 0, instagram: 0, youtube: 0 };
+    const categoryCounts = {};
+    const placesWithVideosSet = /* @__PURE__ */ new Set();
+    let approved = 0;
+    let pending = 0;
+    let observed = 0;
+    let rejected = 0;
+    let totalInternalViews = 0;
+    let totalInternalSaves = 0;
+    let totalExternalViews = 0;
+    let totalExternalLikes = 0;
+    let totalExternalComments = 0;
+    for (const v of allVideos) {
+      if (v.status === "APPROVED") approved++;
+      else if (v.status === "PENDING") pending++;
+      else if (v.status === "OBSERVED") observed++;
+      else if (v.status === "REJECTED") rejected++;
+      if (v.platform === "tiktok") videoByPlatform.tiktok++;
+      else if (v.platform === "instagram") videoByPlatform.instagram++;
+      else if (v.platform === "youtube") videoByPlatform.youtube++;
+      if (v.category) {
+        categoryCounts[v.category] = (categoryCounts[v.category] || 0) + 1;
+      }
+      const linkedPlaces = placesMap[v.id] || [];
+      for (const lp of linkedPlaces) {
+        placesWithVideosSet.add(lp.id);
+      }
+      totalInternalViews += Number(v.internalViewsCount) || 0;
+      totalInternalSaves += Number(v.internalSavesCount) || 0;
+      totalExternalViews += Number(v.externalMetrics?.views) || 0;
+      totalExternalLikes += Number(v.externalMetrics?.likes) || 0;
+      totalExternalComments += Number(v.externalMetrics?.comments) || 0;
+    }
+    const placesWithVideosCount = placesWithVideosSet.size;
+    const catalogCoveragePercent = placeMetrics.totalPlaces > 0 ? Math.round(placesWithVideosCount / placeMetrics.totalPlaces * 1e3) / 10 : 0;
+    const now = /* @__PURE__ */ new Date();
+    const monthKeys = /* @__PURE__ */ new Set();
+    for (let i = 5; i >= 0; i--) {
+      const d = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() - i, 1));
+      monthKeys.add(`${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, "0")}`);
+    }
+    const getMonthKey = (iso) => {
+      if (!iso) return null;
+      const d = new Date(iso);
+      if (Number.isNaN(d.getTime())) return null;
+      return `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, "0")}`;
+    };
+    const buckets = /* @__PURE__ */ new Map();
+    const ensureBucket = (key) => {
+      if (!buckets.has(key)) {
+        buckets.set(key, { places: 0, creators: 0, videos: 0, audits: 0 });
+      }
+      return buckets.get(key);
+    };
+    for (const key of monthKeys) ensureBucket(key);
+    for (const p of placesResult.places) {
+      const key = getMonthKey(p.createdAt);
+      if (key && buckets.has(key)) ensureBucket(key).places++;
+    }
+    for (const c of allCreators) {
+      const key = getMonthKey(c.createdAt);
+      if (key) ensureBucket(key).creators++;
+    }
+    for (const v of allVideos) {
+      const key = getMonthKey(v.createdAt);
+      if (key) ensureBucket(key).videos++;
+    }
+    for (const a of unifiedAudit) {
+      const key = getMonthKey(a.createdAt);
+      if (key) ensureBucket(key).audits++;
+    }
+    const timeline = Array.from(buckets.entries()).sort(([a], [b]) => a.localeCompare(b)).slice(-12).map(([dateKey, counts]) => {
+      const [yearStr, monthStr] = dateKey.split("-");
+      const monthIdx = Math.max(0, Math.min(11, parseInt(monthStr, 10) - 1));
+      return {
+        date: dateKey,
+        label: `${SHORT_MONTHS_ES[monthIdx]} ${yearStr}`,
+        places: counts.places,
+        creators: counts.creators,
+        videos: counts.videos,
+        audits: counts.audits,
+        total: counts.places + counts.creators + counts.videos + counts.audits
+      };
+    });
+    const payload = {
+      ...placeMetrics,
+      creators: {
+        total: allCreators.length,
+        publicCount: publicCreators,
+        hiddenCount: hiddenCreators,
+        verifiedCount: verifiedCreators,
+        byPlatform: creatorByPlatform,
+        totalAudienceFollowers,
+        topCreators
+      },
+      videos: {
+        total: allVideos.length,
+        approved,
+        pending,
+        observed,
+        rejected,
+        byPlatform: videoByPlatform,
+        byCategory: Object.entries(categoryCounts).map(([category, count]) => ({ category, count })).sort((a, b) => b.count - a.count),
+        placesWithVideosCount,
+        catalogCoveragePercent
+      },
+      engagement: {
+        totalInternalViews,
+        totalInternalSaves,
+        totalExternalViews,
+        totalExternalLikes,
+        totalExternalComments
+      },
+      recentActivity: unifiedAudit.slice(0, 20),
+      timeline
+    };
+    res.json({ success: true, data: payload, timestamp: (/* @__PURE__ */ new Date()).toISOString() });
+  } catch (err) {
+    console.error("[Admin Error] Error generating dashboard metrics:", err);
+    res.status(500).json({ success: false, error: "Error al consolidar m\xE9tricas del panel administrativo" });
+  }
+});
+adminRouter.get("/audit", async (req, res) => {
+  const placeRepo = getPlaceRepository();
+  const creatorsRepo = getCreatorsRepository();
+  try {
+    const rawModule = typeof req.query.module === "string" ? req.query.module : "ALL";
+    const moduleFilter = rawModule === "places" || rawModule === "creators" || rawModule === "videos" ? rawModule : "ALL";
+    const actionFilter = typeof req.query.action === "string" ? req.query.action.trim().toUpperCase() : "ALL";
+    const search = typeof req.query.search === "string" ? req.query.search.trim().toLowerCase() : "";
+    const startDate = typeof req.query.startDate === "string" ? req.query.startDate.trim() : "";
+    const endDate = typeof req.query.endDate === "string" ? req.query.endDate.trim() : "";
+    const page = Math.max(1, Number(req.query.page) || 1);
+    const limit = Math.min(200, Math.max(1, Number(req.query.limit) || 50));
+    const startTs = startDate ? (/* @__PURE__ */ new Date(`${startDate}T00:00:00.000Z`)).getTime() : null;
+    const endTs = endDate ? (/* @__PURE__ */ new Date(`${endDate}T23:59:59.999Z`)).getTime() : null;
+    const allEntries = await buildUnifiedAuditEntries(placeRepo, creatorsRepo);
+    const baseFiltered = allEntries.filter((entry) => {
+      if (actionFilter && actionFilter !== "ALL" && entry.action.toUpperCase() !== actionFilter) {
+        return false;
+      }
+      if (search) {
+        const haystack = [
+          entry.entityName,
+          entry.entityId,
+          entry.changeSummary,
+          entry.adminName,
+          entry.adminUserId,
+          entry.action
+        ].filter(Boolean).join(" ").toLowerCase();
+        if (!haystack.includes(search)) return false;
+      }
+      const entryTs = new Date(entry.createdAt).getTime();
+      if (startTs !== null && !Number.isNaN(startTs) && entryTs < startTs) return false;
+      if (endTs !== null && !Number.isNaN(endTs) && entryTs > endTs) return false;
+      return true;
+    });
+    const counts = {
+      all: baseFiltered.length,
+      places: baseFiltered.filter((e) => e.module === "places").length,
+      creators: baseFiltered.filter((e) => e.module === "creators").length,
+      videos: baseFiltered.filter((e) => e.module === "videos").length
+    };
+    const moduleFiltered = moduleFilter === "ALL" ? baseFiltered : baseFiltered.filter((e) => e.module === moduleFilter);
+    const total = moduleFiltered.length;
+    const totalPages = Math.max(1, Math.ceil(total / limit));
+    const offset = (page - 1) * limit;
+    const paginated = moduleFiltered.slice(offset, offset + limit);
+    res.json({
+      success: true,
+      data: paginated,
+      total,
+      page,
+      limit,
+      totalPages,
+      counts
+    });
+  } catch (err) {
+    console.error("[Admin Error] Error fetching unified audit trail:", err);
+    res.status(500).json({ success: false, error: "Error al consultar historial de auditor\xEDa" });
+  }
+});
+adminRouter.get("/categories", async (_req, res) => {
+  try {
+    const data = await getPlaceRepository().getCategoriesStats();
+    res.json({ success: true, data });
+  } catch (err) {
+    console.error("[Admin Error] Error fetching categories stats:", err);
+    res.status(500).json({ success: false, error: "Error al consultar categor\xEDas" });
+  }
+});
+adminRouter.get("/localities", async (_req, res) => {
+  try {
+    const data = await getPlaceRepository().getLocalitiesStats();
+    res.json({ success: true, data });
+  } catch (err) {
+    console.error("[Admin Error] Error fetching localities stats:", err);
+    res.status(500).json({ success: false, error: "Error al consultar localidades" });
+  }
+});
+adminRouter.get("/sources", async (_req, res) => {
+  try {
+    const data = await getPlaceRepository().getSourcesStats();
+    res.json({ success: true, data });
+  } catch (err) {
+    console.error("[Admin Error] Error fetching sources stats:", err);
+    res.status(500).json({ success: false, error: "Error al consultar fuentes de datos" });
+  }
+});
+adminRouter.get("/duplicates", async (_req, res) => {
+  try {
+    const data = await getPlaceRepository().findDuplicates();
+    res.json({ success: true, data });
+  } catch (err) {
+    console.error("[Admin Error] Error finding duplicate places:", err);
+    res.status(500).json({ success: false, error: "Error al detectar lugares duplicados" });
+  }
+});
+adminRouter.post("/duplicates/merge", async (req, res) => {
+  if (!req.user) {
+    res.status(401).json({ success: false, error: "No autorizado" });
+    return;
+  }
+  const parsed = MergeDuplicatesSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({
+      success: false,
+      error: parsed.error.issues.map((i) => i.message).join(", ")
+    });
+    return;
+  }
+  try {
+    const result = await getPlaceRepository().mergeDuplicates(
+      parsed.data.primaryId,
+      parsed.data.duplicateIds,
+      req.user.userId,
+      req.user.name
+    );
+    res.json({
+      success: true,
+      data: result,
+      message: `Fusi\xF3n completada (${result.mergedCount} duplicado(s) integrado(s))`
+    });
+  } catch (err) {
+    console.error("[Admin Error] Error merging duplicate places:", err);
+    res.status(500).json({
+      success: false,
+      error: err instanceof Error ? err.message : "Error al fusionar lugares duplicados"
+    });
+  }
+});
 adminRouter.get("/metrics", async (_req, res) => {
   const repo = getCreatorsRepository();
   try {
@@ -54445,7 +55464,27 @@ adminRouter.delete("/uploads/avatar", async (req, res) => {
 
 // src/server/routes.ts
 init_repositories();
-var apiRouter = Router4();
+var apiRouter = Router5();
+var DEFAULT_PUBLIC_PAGE_SIZE = 50;
+var MAX_PUBLIC_PAGE_SIZE = 100;
+function parsePositiveInteger(value) {
+  if (typeof value !== "string" || !/^[1-9]\d*$/.test(value)) {
+    return null;
+  }
+  const parsed = Number(value);
+  return Number.isSafeInteger(parsed) ? parsed : null;
+}
+function parsePagination(pageValue, limitValue) {
+  const page = pageValue === void 0 ? 1 : parsePositiveInteger(pageValue);
+  const limit = limitValue === void 0 ? DEFAULT_PUBLIC_PAGE_SIZE : parsePositiveInteger(limitValue);
+  if (page === null || limit === null || limit > MAX_PUBLIC_PAGE_SIZE) {
+    return null;
+  }
+  if (!Number.isSafeInteger((page - 1) * limit)) {
+    return null;
+  }
+  return { page, limit };
+}
 apiRouter.get("/health", async (_req, res) => {
   res.setHeader("Content-Type", "application/json");
   const dbHealth = await checkDatabaseHealth();
@@ -54486,24 +55525,28 @@ apiRouter.get("/events", (_req, res) => {
   });
 });
 apiRouter.get("/places", async (req, res) => {
+  const pagination = parsePagination(req.query.page, req.query.limit);
+  if (!pagination) {
+    res.status(400).json({
+      success: false,
+      error: "page debe ser un entero positivo y limit un entero entre 1 y 100"
+    });
+    return;
+  }
   try {
-    const { localityId, category, q, page, limit } = req.query;
-    const places = await catalogRepository.getPlaces({
+    const { localityId, category, q } = req.query;
+    const result = await catalogRepository.getPlacesPage({
       localityId: typeof localityId === "string" ? localityId : void 0,
       category: typeof category === "string" ? category : void 0,
       search: typeof q === "string" ? q : void 0
-    });
-    const pageNum = Math.max(1, Number(page) || 1);
-    const pageSize = Math.min(100, Math.max(1, Number(limit) || 50));
-    const total = places.length;
-    const startIndex = (pageNum - 1) * pageSize;
-    const paginated = places.slice(startIndex, startIndex + pageSize);
+    }, pagination.page, pagination.limit);
     res.json({
       success: true,
-      data: paginated,
-      total,
-      page: pageNum,
-      totalPages: Math.ceil(total / pageSize),
+      data: result.places,
+      total: result.total,
+      page: pagination.page,
+      limit: pagination.limit,
+      totalPages: Math.ceil(result.total / pagination.limit),
       regionConstraint: "La Libertad",
       sources: ["MINCETUR", "OpenStreetMap", "Directorio_Oficial_La_Libertad"]
     });
@@ -54513,14 +55556,35 @@ apiRouter.get("/places", async (req, res) => {
   }
 });
 apiRouter.get("/places/search", async (req, res) => {
+  const pagination = parsePagination(req.query.page, req.query.limit);
+  if (!pagination) {
+    res.status(400).json({
+      success: false,
+      error: "page debe ser un entero positivo y limit un entero entre 1 y 100"
+    });
+    return;
+  }
+  const q = typeof req.query.q === "string" ? req.query.q.trim() : "";
+  if (!q || q.length > 120) {
+    res.status(400).json({
+      success: false,
+      error: "La b\xFAsqueda debe tener entre 1 y 120 caracteres"
+    });
+    return;
+  }
   try {
-    const q = typeof req.query.q === "string" ? req.query.q : "";
     const localityId = typeof req.query.localityId === "string" ? req.query.localityId : void 0;
-    const places = await catalogRepository.searchPlaces(q, localityId);
+    const result = await catalogRepository.getPlacesPage({
+      search: q,
+      localityId
+    }, pagination.page, pagination.limit);
     res.json({
       success: true,
-      data: places,
-      total: places.length
+      data: result.places,
+      total: result.total,
+      page: pagination.page,
+      limit: pagination.limit,
+      totalPages: Math.ceil(result.total / pagination.limit)
     });
   } catch (err) {
     console.error("[Places Error] Error searching places:", err);
@@ -54846,6 +55910,28 @@ process.env.DISABLE_HMR = "true";
 var __filename2 = fileURLToPath2(import.meta.url);
 var __dirname2 = path2.dirname(__filename2);
 var isShuttingDown = false;
+function getAllowedImageSources() {
+  const sources = [
+    "'self'",
+    "data:",
+    "blob:",
+    "https://images.unsplash.com",
+    "https://img.youtube.com",
+    "https://i.ytimg.com",
+    "https://*.tiktokcdn.com",
+    "https://*.cdninstagram.com",
+    "https://*.fbcdn.net"
+  ];
+  const publicUrl = process.env.R2_PUBLIC_URL?.trim();
+  if (publicUrl) {
+    const parsedUrl = new URL(publicUrl);
+    if (parsedUrl.protocol !== "https:" || parsedUrl.username || parsedUrl.password) {
+      throw new Error("R2_PUBLIC_URL debe ser una URL HTTPS v\xE1lida sin credenciales.");
+    }
+    sources.push(parsedUrl.origin);
+  }
+  return sources;
+}
 function registerGracefulShutdown(server) {
   const shutdown = async (signal) => {
     if (isShuttingDown) {
@@ -54892,8 +55978,19 @@ async function startServer() {
     contentSecurityPolicy: {
       directives: {
         defaultSrc: ["'self'"],
-        imgSrc: ["'self'", "data:", "blob:", "https://images.unsplash.com", "https:"],
-        connectSrc: ["'self'", "https://*.openstreetmap.org", "https://router.project-osrm.org"],
+        imgSrc: getAllowedImageSources(),
+        fontSrc: ["'self'", "data:"],
+        connectSrc: [
+          "'self'",
+          "https://router.project-osrm.org",
+          "https://tiles.openfreemap.org"
+        ],
+        frameSrc: [
+          "'self'",
+          "https://www.tiktok.com",
+          "https://www.instagram.com",
+          "https://www.youtube-nocookie.com"
+        ],
         workerSrc: ["'self'", "blob:"],
         // maplibre-gl
         styleSrc: ["'self'", "'unsafe-inline'"],
@@ -54902,6 +55999,10 @@ async function startServer() {
     },
     hsts: { maxAge: 31536e3, includeSubDomains: true }
   }));
+  app.use((_req, res, next) => {
+    res.setHeader("Permissions-Policy", "camera=(), microphone=(), geolocation=(self)");
+    next();
+  });
   let cliPort = null;
   let cliHost = "0.0.0.0";
   for (let i = 2; i < process.argv.length; i++) {
@@ -54966,7 +56067,15 @@ async function startServer() {
   app.use("/api", apiRouter);
   app.use(express2.static(path2.resolve(__dirname2, "public")));
   if (isProduction2) {
-    app.use(express2.static(distPath));
+    app.use(express2.static(distPath, {
+      setHeaders: (res, filePath) => {
+        if (path2.basename(filePath) === "index.html") {
+          res.setHeader("Cache-Control", "no-cache");
+        } else if (filePath.split(path2.sep).includes("assets")) {
+          res.setHeader("Cache-Control", "public, max-age=31536000, immutable");
+        }
+      }
+    }));
     app.get("*", (req, res) => {
       if (req.path.startsWith("/api")) {
         res.setHeader("Content-Type", "application/json");

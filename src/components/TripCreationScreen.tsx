@@ -392,8 +392,8 @@ export const TripCreationScreen: React.FC<TripCreationScreenProps> = ({
                   setEndDate(nextEnd);
                   setErrorMsg(null);
                 }}
-                startLabel="Fecha de llegada"
-                endLabel="Fecha de salida"
+                startLabel="Fecha de inicio"
+                endLabel="Fecha de fin"
                 startId="trip-start-date"
                 endId="trip-end-date"
                 labelClassName="block text-xs text-[#64748B] mb-1"
