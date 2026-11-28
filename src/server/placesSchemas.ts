@@ -46,7 +46,6 @@ export const PlaceCoordinatesSchema = z
   .refine(isWithinLaLibertad, {
     message: 'Las coordenadas deben estar dentro del departamento de La Libertad, Perú',
   });
-
 export const PlaceImageSchema = z.object({
   id: optionalText('El identificador de la imagen', 200),
   url: z.string({ message: 'La URL de la imagen es obligatoria' }).trim().url('La URL de la imagen no es válida'),
@@ -316,4 +315,3 @@ export const ListPlacesQuerySchema = z.object({
     z.enum(['asc', 'desc'], { message: 'Orden inválido (asc o desc)' }).default('desc')
   ),
 });
-

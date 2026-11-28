@@ -16,7 +16,6 @@ test('Place Repository & Admin Workflow Tests', async (t) => {
     assert.equal(list.total, 297, `Expected exactly 297 places in initial seed, got ${list.total}`);
     assert.ok(list.places.length >= 297);
   });
-
   await t.test('2. Filtering by status: PUBLISHED returns all places initially', async () => {
     const published = await repo.listPlaces({ status: 'PUBLISHED', limit: 400 });
     assert.equal(published.total, 297);
@@ -561,4 +560,3 @@ test('HTTP POST /api/admin/places & Shared PlaceValidation Tests', async (t) => 
     assert.ok(body.error.includes('Coordenadas GPS'));
   });
 });
-
