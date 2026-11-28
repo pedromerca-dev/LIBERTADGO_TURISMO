@@ -86,6 +86,14 @@ const safeHttpsUrlSchema = z
     }
   }, { message: 'La URL debe usar protocolo HTTP o HTTPS' });
 
+const CampaignPrizeSchema = z.object({
+  position: z.union([z.literal(1), z.literal(2), z.literal(3)]),
+  title: z.string().trim().min(1).max(120),
+  badge: z.string().trim().min(1).max(80),
+  cashPEN: z.number().nonnegative(),
+  perks: z.array(z.string().trim().max(200)).max(10),
+});
+
 export const CreateCampaignSchema = z.object({
   title: z.string().trim().min(3, 'El título debe tener al menos 3 caracteres').max(120),
   businessName: z.string().trim().min(2, 'El nombre del local es obligatorio').max(100),
@@ -97,13 +105,26 @@ export const CreateCampaignSchema = z.object({
   videoBrief: z.string().trim().max(1000).optional(),
   requirements: z.array(z.string().trim().max(200)).max(10).optional(),
   hashtags: z.array(z.string().trim().max(50)).max(10).optional(),
-  prizes: z.unknown().optional(),
+  prizes: z
+    .object({
+      first: CampaignPrizeSchema,
+      second: CampaignPrizeSchema,
+      third: CampaignPrizeSchema,
+    })
+    .optional(),
 });
 
 export const CreateSubmissionSchema = z.object({
   creatorName: z.string().trim().min(2, 'Nombre del creador obligatorio').max(80),
   creatorHandle: z.string().trim().max(60).optional(),
-  platform: z.enum(['tiktok', 'instagram', 'youtube']).optional(),
+  platform: z
+    .enum(['tiktok', 'reels', 'shorts', 'instagram', 'youtube'])
+    .transform((val): 'tiktok' | 'reels' | 'shorts' => {
+      if (val === 'instagram') return 'reels';
+      if (val === 'youtube') return 'shorts';
+      return val;
+    })
+    .optional(),
   videoUrl: allowedVideoUrlSchema,
   title: z.string().trim().min(2, 'Título obligatorio').max(150),
   caption: z.string().trim().max(500).optional(),
