@@ -20,6 +20,8 @@ export interface DateRangePickerProps {
   endId?: string;
   labelClassName?: string;
   gapClassName?: string;
+  placeholder?: string;
+  buttonClassName?: string;
 }
 
 const WEEKDAYS_ES = ['Lu', 'Ma', 'Mi', 'Ju', 'Vi', 'Sá', 'Do'];
@@ -39,12 +41,14 @@ export const DateRangePicker: React.FC<DateRangePickerProps> = ({
   startDate,
   endDate,
   onChange,
-  startLabel = 'Fecha de llegada',
-  endLabel = 'Fecha de salida',
+  startLabel = 'Fecha de inicio',
+  endLabel = 'Fecha de fin',
   startId = 'start-date-input',
   endId = 'end-date-input',
   labelClassName = 'block text-[11px] font-semibold text-[#17243A] uppercase tracking-wider mb-1',
   gapClassName = 'gap-2.5',
+  placeholder = 'dd / mm / aaaa',
+  buttonClassName,
 }) => {
   const [isOpen, setIsOpen] = useState(false);
   const [activeField, setActiveField] = useState<DateRangeField>('start');
@@ -373,16 +377,19 @@ export const DateRangePicker: React.FC<DateRangePickerProps> = ({
             type="button"
             onClick={() => openForField('start')}
             aria-expanded={isOpen && activeField === 'start'}
-            className={`w-full flex items-center justify-between gap-2 px-2.5 py-1.5 text-xs rounded-xl border text-left transition-colors cursor-pointer ${
-              isOpen && activeField === 'start'
-                ? 'bg-white border-[#E35B44] ring-2 ring-[#E35B44]/15 text-[#0F172A]'
-                : 'bg-[#F7F8FA] border-[#E2E8F0] hover:border-slate-300 text-[#17243A]'
-            }`}
+            className={
+              buttonClassName ??
+              `w-full h-11 flex items-center justify-between gap-2 px-3 text-sm bg-white border rounded-xl text-[#263B35] font-mono text-left transition-all cursor-pointer focus:outline-none ${
+                isOpen && activeField === 'start'
+                  ? 'border-[#E85B49] ring-2 ring-[#E85B49]/15'
+                  : 'border-[#E9E7E1] hover:border-[#263B35]/40'
+              }`
+            }
           >
-            <span className="font-medium truncate">
-              {startDate ? formatSingleDateShort(startDate) : 'Seleccionar'}
+            <span className="truncate">
+              {startDate ? formatSingleDateShort(startDate) : placeholder}
             </span>
-            <Calendar className="w-3.5 h-3.5 text-[#64748B] shrink-0" />
+            <Calendar className="w-4 h-4 text-[#64748B] shrink-0" />
           </button>
         </div>
 
@@ -395,16 +402,19 @@ export const DateRangePicker: React.FC<DateRangePickerProps> = ({
             type="button"
             onClick={() => openForField('end')}
             aria-expanded={isOpen && activeField === 'end'}
-            className={`w-full flex items-center justify-between gap-2 px-2.5 py-1.5 text-xs rounded-xl border text-left transition-colors cursor-pointer ${
-              isOpen && activeField === 'end'
-                ? 'bg-white border-[#E35B44] ring-2 ring-[#E35B44]/15 text-[#0F172A]'
-                : 'bg-[#F7F8FA] border-[#E2E8F0] hover:border-slate-300 text-[#17243A]'
-            }`}
+            className={
+              buttonClassName ??
+              `w-full h-11 flex items-center justify-between gap-2 px-3 text-sm bg-white border rounded-xl text-[#263B35] font-mono text-left transition-all cursor-pointer focus:outline-none ${
+                isOpen && activeField === 'end'
+                  ? 'border-[#E85B49] ring-2 ring-[#E85B49]/15'
+                  : 'border-[#E9E7E1] hover:border-[#263B35]/40'
+              }`
+            }
           >
-            <span className={`font-medium truncate ${!endDate ? 'text-[#64748B]' : ''}`}>
-              {endDate ? formatSingleDateShort(endDate) : 'Seleccionar'}
+            <span className="truncate">
+              {endDate ? formatSingleDateShort(endDate) : placeholder}
             </span>
-            <Calendar className="w-3.5 h-3.5 text-[#64748B] shrink-0" />
+            <Calendar className="w-4 h-4 text-[#64748B] shrink-0" />
           </button>
         </div>
       </div>
