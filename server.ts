@@ -36,14 +36,54 @@ function getAllowedImageSources(): string[] {
   const publicUrl = process.env.R2_PUBLIC_URL?.trim();
 
   if (publicUrl) {
-    const parsedUrl = new URL(publicUrl);
-    if (parsedUrl.protocol !== 'https:' || parsedUrl.username || parsedUrl.password) {
-      throw new Error('R2_PUBLIC_URL debe ser una URL HTTPS válida sin credenciales.');
+    try {
+      const parsedUrl = new URL(publicUrl);
+      if (parsedUrl.protocol !== 'https:' || parsedUrl.username || parsedUrl.password) {
+        console.warn('[LibertadGO] Ignoring R2_PUBLIC_URL in CSP img-src: must be a valid HTTPS URL without credentials.');
+      } else {
+        sources.push(parsedUrl.origin);
+      }
+    } catch {
+      console.warn('[LibertadGO] Ignoring invalid R2_PUBLIC_URL in CSP img-src.');
     }
-    sources.push(parsedUrl.origin);
   }
 
   return sources;
+}
+
+function getFrameAncestorsPolicy(): { frameAncestors: string[]; disableFrameguard: boolean } {
+  const rawCsp = process.env.CSP_HEADER_VALUE;
+  if (!rawCsp) {
+    return { frameAncestors: ["'none'"], disableFrameguard: false };
+  }
+
+  const match = rawCsp.match(/(?:^|;)\s*frame-ancestors\s+([^;]+)/i);
+  if (!match?.[1]) {
+    return { frameAncestors: ["'none'"], disableFrameguard: false };
+  }
+
+  const allowed = match[1]
+    .trim()
+    .split(/\s+/)
+    .filter((token) => {
+      if (token === "'self'" || token === "'none'") return true;
+      try {
+        const parsed = new URL(token);
+        return parsed.protocol === 'https:' && !parsed.username && !parsed.password;
+      } catch {
+        return false;
+      }
+    });
+
+  if (allowed.length === 0) {
+    return { frameAncestors: ["'none'"], disableFrameguard: false };
+  }
+
+  const hasExternalOrigin = allowed.some((token) => token.startsWith('https://'));
+  return {
+    frameAncestors: allowed,
+    disableFrameguard: hasExternalOrigin,
+  };
 }
 
 function registerGracefulShutdown(server: Server): void {
@@ -98,7 +138,10 @@ async function startServer() {
   const app = express();
   app.disable('x-powered-by');
   app.set('trust proxy', 1); // Cloud Run: 1 proxy hop
+  const framePolicy = getFrameAncestorsPolicy();
+
   app.use(helmet({
+    frameguard: framePolicy.disableFrameguard ? false : { action: 'sameorigin' },
     contentSecurityPolicy: {
       directives: {
         defaultSrc: ["'self'"],
@@ -117,7 +160,7 @@ async function startServer() {
         ],
         workerSrc: ["'self'", 'blob:'], // maplibre-gl
         styleSrc: ["'self'", "'unsafe-inline'"],
-        frameAncestors: ["'none'"],
+        frameAncestors: framePolicy.frameAncestors,
       },
     },
     hsts: { maxAge: 31536000, includeSubDomains: true },
@@ -147,15 +190,23 @@ async function startServer() {
   }
 
   // In AI Studio or development, use port 3000. In production (Cloud Run), honor process.env.PORT (8080).
-  const PORT = (cliPort && !isNaN(cliPort))
-    ? cliPort
-    : (process.env.NODE_ENV === 'production' && process.env.PORT ? Number(process.env.PORT) : 3000);
+  const hasCliPort = cliPort !== null && !Number.isNaN(cliPort) && cliPort > 0;
+  const envPort = process.env.PORT ? Number(process.env.PORT) : NaN;
+  const useEnvPort = !hasCliPort && process.env.NODE_ENV === 'production' && !Number.isNaN(envPort) && envPort > 0;
+  const PORT = hasCliPort ? cliPort! : (useEnvPort ? envPort : 3000);
+  const portSource = hasCliPort ? 'cli(--port)' : (useEnvPort ? 'env(PORT)' : 'default(3000)');
   const HOST = cliHost || '0.0.0.0';
 
   const distPath = path.resolve(__dirname, 'dist');
-  const isProduction =
-    process.env.NODE_ENV === 'production' &&
-    fs.existsSync(path.join(distPath, 'index.html'));
+  const hasDistIndex = fs.existsSync(path.join(distPath, 'index.html'));
+  const isProduction = process.env.NODE_ENV === 'production' && hasDistIndex;
+
+  console.log(
+    `[LibertadGO] Starting server (node=${process.version}, mode=${isProduction ? 'production' : 'development'}, host=${HOST}, port=${PORT}, portSource=${portSource}, distIndex=${hasDistIndex})`
+  );
+  console.log(
+    `[LibertadGO] Config presence: DATABASE_URL=${Boolean(process.env.DATABASE_URL?.trim())}, SESSION_SECRET=${Boolean(process.env.SESSION_SECRET?.trim())}, ADMIN_INITIAL_EMAIL=${Boolean(process.env.ADMIN_INITIAL_EMAIL?.trim())}, CSP_FRAME_OVERRIDE=${framePolicy.disableFrameguard}`
+  );
 
   let configError: string | null = null;
 
@@ -246,11 +297,12 @@ async function startServer() {
       res.status(404).json({ success: false, error: 'Endpoint API no encontrado' });
     });
 
-    // Servidor de desarrollo Vite con HMR desactivado para evitar colisiones de puerto WebSocket
+    // Servidor de desarrollo Vite con HMR y WebSocket desactivados para evitar colisiones de puerto
     const vite = await createViteServer({
       server: {
         middlewareMode: true,
         hmr: false,
+        ws: false,
       },
       appType: 'spa',
     });
@@ -282,6 +334,11 @@ async function startServer() {
 
   process.on('unhandledRejection', (reason) => {
     console.warn('[LibertadGO Warning] Unhandled Rejection:', reason);
+  });
+
+  process.on('uncaughtException', (err) => {
+    console.error('[LibertadGO Fatal] Uncaught Exception:', err?.message || err);
+    process.exit(1);
   });
 
   // 4. Register orderly shutdown handlers for Cloud Run SIGTERM / SIGINT
