@@ -330,7 +330,8 @@ export function validateAndBuildPlacePayload(input: PlaceFormInput): {
     },
     safetyScore: safety,
     tags: parsedTags.length > 0 ? parsedTags : input.isEdit ? [] : undefined,
-    images: sanitizedImages.length > 0 ? sanitizedImages : undefined,
+    // An explicit empty array means the administrator removed every image.
+    images: sanitizedImages,
     changeSummary: normalizedChangeSummary ?? (input.isEdit ? 'Actualización de datos' : 'Creación inicial'),
   };
 

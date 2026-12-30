@@ -51,7 +51,7 @@ export const PlacesListView: React.FC<PlacesListViewProps> = ({
   const [localityId, setLocalityId] = useState<string>('todas');
   const [isVerified, setIsVerified] = useState<string>('ALL');
 
-  const fetchPlaces = async () => {
+  const fetchPlaces = async (signal?: AbortSignal) => {
     setIsLoading(true);
     setError(null);
     try {
@@ -72,6 +72,7 @@ export const PlacesListView: React.FC<PlacesListViewProps> = ({
       const res = await fetch(`/api/admin/places?${params.toString()}`, {
         headers,
         credentials: 'include',
+        signal,
       });
 
       if (!res.ok) {
@@ -88,14 +89,17 @@ export const PlacesListView: React.FC<PlacesListViewProps> = ({
         throw new Error(json.error || 'Error al consultar lugares');
       }
     } catch (err) {
+      if (err instanceof Error && err.name === 'AbortError') return;
       setError(err instanceof Error ? err.message : 'Error al cargar catálogo');
     } finally {
-      setIsLoading(false);
+      if (!signal?.aborted) setIsLoading(false);
     }
   };
 
   useEffect(() => {
-    fetchPlaces();
+    const controller = new AbortController();
+    void fetchPlaces(controller.signal);
+    return () => controller.abort();
   }, [page, status, category, localityId, isVerified, refreshKey, token]);
 
   const handleSearchSubmit = (e: React.FormEvent) => {

@@ -50232,11 +50232,23 @@ var init_postgresPlaceRepository = __esm({
         const dataRes = await this.pool.query(dataQuery, [...values, limit, offset]);
         const placeIds = dataRes.rows.map((row) => row.id);
         const imagesByPlaceId = /* @__PURE__ */ new Map();
+        const sourcesByPlaceId = /* @__PURE__ */ new Map();
+        const hoursByPlaceId = /* @__PURE__ */ new Map();
         if (placeIds.length > 0) {
-          const imgRes = await this.pool.query(
-            "SELECT * FROM place_images WHERE place_id = ANY($1::text[]) ORDER BY order_index ASC",
-            [placeIds]
-          );
+          const [imgRes, sourceRes, hoursRes] = await Promise.all([
+            this.pool.query(
+              "SELECT * FROM place_images WHERE place_id = ANY($1::text[]) ORDER BY order_index ASC",
+              [placeIds]
+            ),
+            this.pool.query(
+              "SELECT * FROM place_sources WHERE place_id = ANY($1::text[]) ORDER BY created_at ASC",
+              [placeIds]
+            ),
+            this.pool.query(
+              "SELECT * FROM place_opening_hours WHERE place_id = ANY($1::text[]) ORDER BY day_of_week ASC",
+              [placeIds]
+            )
+          ]);
           for (const img of imgRes.rows) {
             const list = imagesByPlaceId.get(img.place_id) || [];
             list.push({
@@ -50249,9 +50261,35 @@ var init_postgresPlaceRepository = __esm({
             });
             imagesByPlaceId.set(img.place_id, list);
           }
+          for (const source of sourceRes.rows) {
+            const list = sourcesByPlaceId.get(source.place_id) || [];
+            list.push({
+              placeId: source.place_id,
+              sourceId: source.source_id,
+              externalId: source.external_id,
+              rawDataRef: source.raw_data_ref || void 0,
+              lastSyncedAt: source.last_synced_at ? new Date(source.last_synced_at).toISOString() : (/* @__PURE__ */ new Date()).toISOString()
+            });
+            sourcesByPlaceId.set(source.place_id, list);
+          }
+          for (const hour of hoursRes.rows) {
+            const list = hoursByPlaceId.get(hour.place_id) || [];
+            list.push({
+              dayOfWeek: hour.day_of_week,
+              openTime: hour.open_time,
+              closeTime: hour.close_time,
+              isClosed: Boolean(hour.is_closed)
+            });
+            hoursByPlaceId.set(hour.place_id, list);
+          }
         }
         const places = dataRes.rows.map(
-          (row) => this.mapRowToPlace(row, imagesByPlaceId.get(row.id) || [])
+          (row) => this.mapRowToPlace(
+            row,
+            imagesByPlaceId.get(row.id) || [],
+            sourcesByPlaceId.get(row.id) || [],
+            hoursByPlaceId.get(row.id) || []
+          )
         );
         return {
           places,
@@ -50347,8 +50385,8 @@ var init_postgresPlaceRepository = __esm({
               data.localityId || "trujillo",
               data.localityName || "Trujillo",
               data.address || "Trujillo, La Libertad",
-              data.coordinates?.lat || -8.1118,
-              data.coordinates?.lng || -79.0287,
+              data.coordinates?.lat ?? -8.1118,
+              data.coordinates?.lng ?? -79.0287,
               data.geohash || null,
               data.fullDescription || null,
               data.shortDescription || "",
@@ -50357,31 +50395,24 @@ var init_postgresPlaceRepository = __esm({
               data.website || null,
               data.mapsUrl || null,
               data.googlePlaceId || null,
-              data.priceLevel || 2,
+              data.priceLevel ?? 2,
               data.rating !== void 0 ? data.rating : 4.5,
-              data.reviewsCount || 0,
-              data.recommendedDurationMinutes || 60,
+              data.reviewsCount ?? 0,
+              data.recommendedDurationMinutes ?? 60,
               data.tags || ["turismo", "la-libertad"],
-              data.safetyReport ? JSON.stringify(data.safetyReport) : null,
-              data.predictionScore ? JSON.stringify(data.predictionScore) : null,
+              data.safetyReport ? JSON.stringify(data.safetyReport) : data.safetyScore !== void 0 ? JSON.stringify({ score: data.safetyScore }) : null,
+              data.predictionScore != null ? JSON.stringify(data.predictionScore) : null,
               data.status || "PUBLISHED",
               data.verification?.verificationLevel || "partner_verified",
               Boolean(data.verification?.isVerified ?? true),
-              adminName,
-              (/* @__PURE__ */ new Date()).toISOString(),
+              data.verification?.verifiedBy || adminName,
+              data.verification?.verifiedAt || (/* @__PURE__ */ new Date()).toISOString(),
               data.verification?.notes || null,
               adminUserId.startsWith("user_") ? adminUserId : null,
               adminUserId.startsWith("user_") ? adminUserId : null
             ]
           );
-          const images = Array.isArray(data.images) && data.images.length > 0 ? data.images : [
-            {
-              id: `img_${Date.now()}`,
-              url: "https://images.unsplash.com/photo-1544025162-d76694265947?auto=format&fit=crop&w=800&q=80",
-              caption: data.name,
-              isCover: true
-            }
-          ];
+          const images = Array.isArray(data.images) ? data.images : [];
           for (let i = 0; i < images.length; i++) {
             const img = images[i];
             await client.query(
@@ -50399,6 +50430,40 @@ var init_postgresPlaceRepository = __esm({
                 i
               ]
             );
+          }
+          if (Array.isArray(data.openingHours)) {
+            for (const hour of data.openingHours) {
+              await client.query(
+                `INSERT INTO place_opening_hours (
+              id, place_id, day_of_week, open_time, close_time, is_closed
+            ) VALUES ($1, $2, $3, $4, $5, $6)`,
+                [
+                  `hrs_${id}_${hour.dayOfWeek}`,
+                  id,
+                  hour.dayOfWeek,
+                  hour.openTime || "00:00",
+                  hour.closeTime || "00:00",
+                  Boolean(hour.isClosed)
+                ]
+              );
+            }
+          }
+          if (Array.isArray(data.sources)) {
+            for (let i = 0; i < data.sources.length; i++) {
+              const source = data.sources[i];
+              await client.query(
+                `INSERT INTO place_sources (
+              id, place_id, source_id, external_id, raw_data_ref, last_synced_at, created_at
+            ) VALUES ($1, $2, $3, $4, $5, NOW(), NOW())`,
+                [
+                  `src_${id}_${i}_${crypto2.randomBytes(3).toString("hex")}`,
+                  id,
+                  source.sourceId,
+                  source.externalId,
+                  source.rawDataRef || null
+                ]
+              );
+            }
           }
           const isCreateSystem = !adminUserId || adminUserId === "system" || !adminUserId.startsWith("user_");
           await client.query(
@@ -50431,64 +50496,131 @@ var init_postgresPlaceRepository = __esm({
         return this.updatePlaceAsync(id, data, adminUserId, adminName, summary);
       }
       async updatePlaceAsync(id, data, adminUserId, adminName, summary) {
+        const existing = await this.getPlaceByIdAsync(id);
+        if (!existing) return null;
         const client = await this.pool.connect();
         try {
           await client.query("BEGIN");
-          const existing = await this.getPlaceByIdAsync(id);
-          if (!existing) {
-            await client.query("ROLLBACK");
-            return null;
-          }
           const isUpdateSystem = !adminUserId || adminUserId === "system" || !adminUserId.startsWith("user_");
           const resolvedUserId = isUpdateSystem ? null : adminUserId;
           await client.query(
             `UPDATE places SET
-          name = COALESCE($1, name),
-          category = COALESCE($2, category),
-          subcategory = COALESCE($3, subcategory),
-          locality_id = COALESCE($4, locality_id),
-          locality_name = COALESCE($5, locality_name),
-          address = COALESCE($6, address),
-          latitude = COALESCE($7, latitude),
-          longitude = COALESCE($8, longitude),
-          short_description = COALESCE($9, short_description),
-          description = COALESCE($10, description),
-          phone = COALESCE($11, phone),
-          email = COALESCE($12, email),
-          website = COALESCE($13, website),
-          maps_url = COALESCE($14, maps_url),
-          price_level = COALESCE($15, price_level),
-          recommended_duration_minutes = COALESCE($16, recommended_duration_minutes),
-          status = COALESCE($17, status),
-          tags = COALESCE($18, tags),
-          safety_data = COALESCE($19, safety_data),
-          updated_by = $20,
+          name = $1,
+          category = $2,
+          subcategory = $3,
+          locality_id = $4,
+          locality_name = $5,
+          address = $6,
+          latitude = $7,
+          longitude = $8,
+          short_description = $9,
+          description = $10,
+          phone = $11,
+          email = $12,
+          website = $13,
+          maps_url = $14,
+          price_level = $15,
+          recommended_duration_minutes = $16,
+          status = $17,
+          tags = $18,
+          safety_data = $19,
+          verification_level = $20,
+          is_verified = $21,
+          verification_notes = $22,
+          verified_by = $23,
+          verified_at = $24,
+          updated_by = $25,
           updated_at = NOW()
-        WHERE id = $21`,
+        WHERE id = $26`,
             [
-              data.name || null,
-              data.category || null,
-              data.subcategory || null,
-              data.localityId || null,
-              data.localityName || null,
-              data.address || null,
-              data.coordinates?.lat || null,
-              data.coordinates?.lng || null,
-              data.shortDescription || null,
-              data.fullDescription || null,
-              data.phone || null,
-              data.email || null,
-              data.website || null,
-              data.mapsUrl || null,
-              data.priceLevel || null,
-              data.recommendedDurationMinutes || null,
-              data.status || null,
-              data.tags || null,
-              data.safetyReport ? JSON.stringify(data.safetyReport) : null,
+              data.name !== void 0 ? data.name : existing.name,
+              data.category !== void 0 ? data.category : existing.category,
+              data.subcategory !== void 0 ? data.subcategory : existing.subcategory ?? null,
+              data.localityId !== void 0 ? data.localityId : existing.localityId,
+              data.localityName !== void 0 ? data.localityName : existing.localityName,
+              data.address !== void 0 ? data.address : existing.address,
+              data.coordinates?.lat !== void 0 ? data.coordinates.lat : existing.coordinates.lat,
+              data.coordinates?.lng !== void 0 ? data.coordinates.lng : existing.coordinates.lng,
+              data.shortDescription !== void 0 ? data.shortDescription : existing.shortDescription,
+              data.fullDescription !== void 0 ? data.fullDescription : existing.fullDescription ?? null,
+              data.phone !== void 0 ? data.phone : existing.phone ?? null,
+              data.email !== void 0 ? data.email : existing.email ?? null,
+              data.website !== void 0 ? data.website : existing.website ?? null,
+              data.mapsUrl !== void 0 ? data.mapsUrl : existing.mapsUrl ?? null,
+              data.priceLevel !== void 0 ? data.priceLevel : existing.priceLevel ?? null,
+              data.recommendedDurationMinutes !== void 0 ? data.recommendedDurationMinutes : existing.recommendedDurationMinutes,
+              data.status !== void 0 ? data.status : existing.status,
+              data.tags !== void 0 ? data.tags : existing.tags,
+              data.safetyReport !== void 0 ? JSON.stringify(data.safetyReport) : data.safetyScore !== void 0 ? JSON.stringify({ ...existing.safetyReport || {}, score: data.safetyScore }) : existing.safetyReport ? JSON.stringify(existing.safetyReport) : null,
+              data.verification?.verificationLevel ?? existing.verification?.verificationLevel ?? "partner_verified",
+              data.verification?.isVerified ?? existing.verification?.isVerified ?? false,
+              data.verification?.notes !== void 0 ? data.verification.notes : existing.verification?.notes ?? null,
+              data.verification?.verifiedBy !== void 0 ? data.verification.verifiedBy : existing.verification?.verifiedBy ?? null,
+              data.verification?.verifiedAt !== void 0 ? data.verification.verifiedAt : existing.verification?.verifiedAt ?? null,
               resolvedUserId,
               id
             ]
           );
+          if (data.images !== void 0) {
+            await client.query("DELETE FROM place_images WHERE place_id = $1", [id]);
+            const images = Array.isArray(data.images) ? data.images : [];
+            for (let i = 0; i < images.length; i++) {
+              const image = images[i];
+              await client.query(
+                `INSERT INTO place_images (
+              id, place_id, url, caption, author, license, is_cover, order_index, created_at
+            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, NOW())`,
+                [
+                  image.id || `img_${id}_${i}_${crypto2.randomBytes(3).toString("hex")}`,
+                  id,
+                  image.url,
+                  image.caption || null,
+                  image.author || null,
+                  image.license || null,
+                  Boolean(image.isCover),
+                  i
+                ]
+              );
+            }
+          }
+          if (data.openingHours !== void 0) {
+            await client.query("DELETE FROM place_opening_hours WHERE place_id = $1", [id]);
+            const hours = Array.isArray(data.openingHours) ? data.openingHours : [];
+            for (const hour of hours) {
+              await client.query(
+                `INSERT INTO place_opening_hours (
+              id, place_id, day_of_week, open_time, close_time, is_closed
+            ) VALUES ($1, $2, $3, $4, $5, $6)`,
+                [
+                  `hrs_${id}_${hour.dayOfWeek}`,
+                  id,
+                  hour.dayOfWeek,
+                  hour.openTime || "00:00",
+                  hour.closeTime || "00:00",
+                  Boolean(hour.isClosed)
+                ]
+              );
+            }
+          }
+          if (data.sources !== void 0) {
+            await client.query("DELETE FROM place_sources WHERE place_id = $1", [id]);
+            const sources = Array.isArray(data.sources) ? data.sources : [];
+            for (let i = 0; i < sources.length; i++) {
+              const source = sources[i];
+              await client.query(
+                `INSERT INTO place_sources (
+              id, place_id, source_id, external_id, raw_data_ref, last_synced_at, created_at
+            ) VALUES ($1, $2, $3, $4, $5, NOW(), NOW())`,
+                [
+                  `src_${id}_${i}_${crypto2.randomBytes(3).toString("hex")}`,
+                  id,
+                  source.sourceId,
+                  source.externalId,
+                  source.rawDataRef || null
+                ]
+              );
+            }
+          }
           await client.query(
             `INSERT INTO place_audit_log (
           id, place_id, actor_type, admin_user_id, admin_name, action,
