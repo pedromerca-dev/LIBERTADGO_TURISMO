@@ -1,5 +1,5 @@
-import React from 'react';
-import { Play, MapPin, CheckCircle2 } from 'lucide-react';
+import React, { useEffect, useState } from 'react';
+import { Play, MapPin, CheckCircle2, Video } from 'lucide-react';
 
 export interface TikTokVideoCardProps {
   videoUrl: string;
@@ -17,14 +17,12 @@ export interface TikTokVideoCardProps {
 
 /**
  * TikTok Video Card — Clean, media-focused UI inspired by TikTok simplicity.
- * Displays only:
- * - Video thumbnail / preview
- * - Title of the video
- * - Creator handle & platform (e.g. @creador · TikTok)
- * - Associated place
- * - Original publication date (if available)
- * - Approved content indicator
- * - Direct action: "Ver en TikTok"
+ * Displays:
+ * - External video thumbnail with neutral fallback if missing/expired
+ * - Creator avatar (or initials fallback)
+ * - Real creator handle or plain name (never fabricates @creador_de_contenido)
+ * - Title/description, associated place, date (if available), approved badge
+ * - Direct action: "Ver en TikTok" (or YouTube / Instagram)
  */
 export function TikTokVideoCard({
   videoUrl,
@@ -38,45 +36,74 @@ export function TikTokVideoCard({
   publishedDate,
   isApproved = true,
 }: TikTokVideoCardProps) {
+  const [thumbnailFailed, setThumbnailFailed] = useState(false);
+  const [avatarFailed, setAvatarFailed] = useState(false);
+
+  const cleanThumbUrl = thumbnailUrl?.trim() || '';
+  const cleanAvatarUrl = creatorAvatarUrl?.trim() || '';
+
+  useEffect(() => {
+    setThumbnailFailed(false);
+  }, [cleanThumbUrl]);
+
+  useEffect(() => {
+    setAvatarFailed(false);
+  }, [cleanAvatarUrl]);
+
   const platformLabel =
     platform === 'youtube' ? 'YouTube' : platform === 'instagram' ? 'Instagram' : 'TikTok';
 
-  // Format creator and handle
-  const cleanCreator = creator.trim() || 'Creador de contenido';
-  const handleDisplay = creatorHandle
-    ? (creatorHandle.startsWith('@') ? creatorHandle : `@${creatorHandle}`)
-    : (cleanCreator.startsWith('@') ? cleanCreator : `@${cleanCreator.toLowerCase().replace(/\s+/g, '_')}`);
-  const creatorInitials = handleDisplay.replace(/^@/, '').slice(0, 2).toUpperCase() || 'CR';
+  // Authentic creator display — never fabricates @creador_de_contenido
+  const normalizedHandle = creatorHandle?.trim().replace(/^@+/, '') || '';
+  const rawCreator = creator?.trim() || '';
+  const isGenericCreatorPlaceholder = rawCreator.toLowerCase() === 'creador de contenido';
+
+  const creatorDisplay = normalizedHandle
+    ? `@${normalizedHandle}`
+    : rawCreator && !isGenericCreatorPlaceholder
+    ? rawCreator
+    : 'Creador no especificado';
+
+  const initialsSource = normalizedHandle || (!isGenericCreatorPlaceholder ? rawCreator.replace(/^@+/, '') : '');
+  const creatorInitials = initialsSource
+    ? initialsSource.slice(0, 2).toUpperCase()
+    : '';
+
+  const showThumbnail = Boolean(cleanThumbUrl) && !thumbnailFailed;
+  const showAvatar = Boolean(cleanAvatarUrl) && !avatarFailed;
+  const displayTitle = title?.trim() || 'Sin descripción disponible';
 
   return (
     <article className="group overflow-hidden rounded-lg border border-[#E9E7E1] bg-white transition-colors hover:border-slate-300 flex flex-col justify-between">
       {/* Visual media preview container */}
       <div className="relative aspect-[16/9] overflow-hidden bg-slate-900">
-        {thumbnailUrl ? (
+        {showThumbnail ? (
           <img
-            src={thumbnailUrl}
-            alt={title}
+            src={cleanThumbUrl}
+            alt={displayTitle}
             className="h-full w-full object-cover transition-transform duration-300 group-hover:scale-105"
             loading="lazy"
+            referrerPolicy="no-referrer"
+            onError={() => setThumbnailFailed(true)}
           />
-        ) : creatorAvatarUrl ? (
-          <div className="relative flex h-full w-full flex-col items-center justify-center p-3 text-white overflow-hidden bg-slate-800">
-            <img
-              src={creatorAvatarUrl}
-              alt={cleanCreator}
-              className="w-12 h-12 rounded-full object-cover border border-white/40 shadow-sm"
-            />
-            <span className="text-xs font-medium text-white/90 mt-1 truncate max-w-[140px]">
-              {handleDisplay}
-            </span>
-          </div>
         ) : (
           <div className="relative flex h-full w-full flex-col items-center justify-center p-3 text-white bg-slate-800">
-            <div className="w-10 h-10 rounded-full bg-white/10 border border-white/20 flex items-center justify-center text-xs font-semibold text-white">
-              {creatorInitials}
-            </div>
-            <span className="text-xs font-medium text-slate-300 mt-1 truncate max-w-[140px]">
-              {handleDisplay}
+            {showAvatar ? (
+              <img
+                src={cleanAvatarUrl}
+                alt={creatorDisplay}
+                className="w-12 h-12 rounded-full object-cover border border-white/40 shadow-sm"
+                loading="lazy"
+                referrerPolicy="no-referrer"
+                onError={() => setAvatarFailed(true)}
+              />
+            ) : (
+              <div className="w-10 h-10 rounded-full bg-white/10 border border-white/20 flex items-center justify-center text-xs font-semibold text-white">
+                {creatorInitials || <Video className="w-4 h-4 text-slate-300" />}
+              </div>
+            )}
+            <span className="text-xs font-medium text-slate-200 mt-1.5 truncate max-w-[160px]">
+              {creatorDisplay}
             </span>
           </div>
         )}
@@ -96,17 +123,33 @@ export function TikTokVideoCard({
 
       {/* Video Content Information */}
       <div className="p-3 flex-1 flex flex-col justify-between space-y-2">
-        <div className="space-y-1">
+        <div className="space-y-1.5">
           {/* Title */}
           <h3 className="line-clamp-2 text-xs font-semibold text-[#263B35] leading-snug">
-            {title}
+            {displayTitle}
           </h3>
 
-          {/* @creator · Platform */}
-          <p className="text-[11px] text-[#64748B] truncate">
-            <span className="font-medium text-[#263B35]">{handleDisplay}</span>
-            <span> · {platformLabel}</span>
-          </p>
+          {/* Avatar + Creator + Platform */}
+          <div className="flex items-center gap-1.5 min-w-0">
+            {showAvatar ? (
+              <img
+                src={cleanAvatarUrl}
+                alt={creatorDisplay}
+                className="w-5 h-5 rounded-full object-cover border border-slate-200 shrink-0"
+                loading="lazy"
+                referrerPolicy="no-referrer"
+                onError={() => setAvatarFailed(true)}
+              />
+            ) : (
+              <div className="w-5 h-5 rounded-full bg-[#F7F2E8] border border-[#E9E7E1] text-[#263B35] flex items-center justify-center text-[9px] font-bold shrink-0">
+                {creatorInitials || <Video className="w-2.5 h-2.5 text-slate-400" />}
+              </div>
+            )}
+            <p className="text-[11px] text-[#64748B] truncate">
+              <span className="font-medium text-[#263B35]">{creatorDisplay}</span>
+              <span> · {platformLabel}</span>
+            </p>
+          </div>
 
           {/* Associated place */}
           {placeName && (
@@ -145,3 +188,4 @@ export function TikTokVideoCard({
     </article>
   );
 }
+

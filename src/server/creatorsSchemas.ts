@@ -30,6 +30,28 @@ export const safeUrlSchema = z
     }
   );
 
+export const safeThumbnailUrlSchema = z
+  .string()
+  .trim()
+  .min(1, 'La URL de la miniatura no puede estar vacía')
+  .max(1500, 'La URL de la miniatura no puede exceder 1500 caracteres')
+  .refine(
+    (u) => {
+      if (u.startsWith('/uploads/')) {
+        return !u.includes('..') && /^\/uploads\/[a-zA-Z0-9_\-\.\/]+$/.test(u);
+      }
+      try {
+        const parsed = new URL(u);
+        return parsed.protocol === 'https:' || parsed.protocol === 'http:';
+      } catch {
+        return false;
+      }
+    },
+    {
+      message: 'La miniatura debe ser una URL externa válida (HTTP/HTTPS) o una ruta local permitida',
+    }
+  );
+
 export const optionalUrlOrEmptySchema = safeUrlSchema
   .or(z.literal(''))
   .optional()
@@ -93,18 +115,21 @@ export const CreatorProfileSchema = z.object({
     .number()
     .int('Los seguidores de TikTok deben ser un número entero')
     .nonnegative('Los seguidores de TikTok no pueden ser negativos')
+    .max(2147483647, 'Los seguidores de TikTok exceden el límite permitido')
     .optional()
     .nullable(),
   instagramFollowers: z
     .number()
     .int('Los seguidores de Instagram deben ser un número entero')
     .nonnegative('Los seguidores de Instagram no pueden ser negativos')
+    .max(2147483647, 'Los seguidores de Instagram exceden el límite permitido')
     .optional()
     .nullable(),
   youtubeSubscribers: z
     .number()
     .int('Los suscriptores de YouTube deben ser un número entero')
     .nonnegative('Los suscriptores de YouTube no pueden ser negativos')
+    .max(2147483647, 'Los suscriptores de YouTube exceden el límite permitido')
     .optional()
     .nullable(),
   audienceUpdatedAt: z.string().optional().nullable(),
@@ -167,7 +192,7 @@ export const SubmitVideoSchema = z.object({
     .refine((locId) => !locId || validLocalityIds.has(locId), {
       message: 'La localidad especificada debe pertenecer a la región La Libertad',
     }),
-  thumbnailUrl: safeUrlSchema.optional().nullable(),
+  thumbnailUrl: safeThumbnailUrlSchema.optional().nullable(),
   placeIds: z
     .array(z.string().trim().max(100))
     .max(10, 'No puedes vincular más de 10 lugares por video')
@@ -192,7 +217,7 @@ export const SubmitVideoSchema = z.object({
 );
 
 export const ModerationActionSchema = z.object({
-  action: z.enum(['APPROVE', 'REJECT', 'OBSERVE', 'HIDE']),
+  action: z.enum(['APPROVE', 'REJECT', 'OBSERVE', 'HIDE', 'RESTORE']),
   reason: z
     .string()
     .trim()
@@ -209,6 +234,17 @@ export const ModerationActionSchema = z.object({
     .array(z.string().trim().max(100))
     .max(10, 'No puedes vincular más de 10 lugares verificados')
     .optional(),
+}).superRefine((data, ctx) => {
+  if (
+    (data.action === 'OBSERVE' || data.action === 'REJECT' || data.action === 'HIDE') &&
+    (!data.reason || data.reason.trim().length < 3)
+  ) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      path: ['reason'],
+      message: 'Debes indicar un motivo claro (mínimo 3 caracteres) para esta acción de moderación.',
+    });
+  }
 });
 
 export const AdminCreateVideoSchema = z.object({
@@ -245,7 +281,7 @@ export const AdminCreateVideoSchema = z.object({
     .refine((locId) => !locId || validLocalityIds.has(locId), {
       message: 'La localidad especificada debe pertenecer a la región La Libertad',
     }),
-  thumbnailUrl: safeUrlSchema.optional().nullable(),
+  thumbnailUrl: safeThumbnailUrlSchema.optional().nullable(),
   creatorProfileId: z
     .string()
     .trim()
@@ -317,7 +353,7 @@ export const AdminUpdateVideoSchema = z.object({
     .refine((locId) => !locId || validLocalityIds.has(locId), {
       message: 'La localidad especificada debe pertenecer a la región La Libertad',
     }),
-  thumbnailUrl: safeUrlSchema.optional().nullable(),
+  thumbnailUrl: safeThumbnailUrlSchema.optional().nullable(),
   creatorProfileId: z
     .string()
     .trim()
@@ -361,7 +397,7 @@ export const AdminUpdateVideoSchema = z.object({
 );
 
 export const AdminCreateCreatorSchema = z.object({
-  userId: z.string().trim().optional(),
+  userId: z.string().trim().optional().nullable(),
   handle: z
     .string()
     .trim()
@@ -382,18 +418,21 @@ export const AdminCreateCreatorSchema = z.object({
     .number()
     .int('Los seguidores de TikTok deben ser un número entero')
     .nonnegative('Los seguidores de TikTok no pueden ser negativos')
+    .max(2147483647, 'Los seguidores de TikTok exceden el límite permitido')
     .optional()
     .nullable(),
   instagramFollowers: z
     .number()
     .int('Los seguidores de Instagram deben ser un número entero')
     .nonnegative('Los seguidores de Instagram no pueden ser negativos')
+    .max(2147483647, 'Los seguidores de Instagram exceden el límite permitido')
     .optional()
     .nullable(),
   youtubeSubscribers: z
     .number()
     .int('Los suscriptores de YouTube deben ser un número entero')
     .nonnegative('Los suscriptores de YouTube no pueden ser negativos')
+    .max(2147483647, 'Los suscriptores de YouTube exceden el límite permitido')
     .optional()
     .nullable(),
   audienceUpdatedAt: z.string().optional().nullable(),

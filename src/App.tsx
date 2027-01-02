@@ -89,8 +89,8 @@ function MainAppContent() {
   const [selectedLocality, setSelectedLocality] = useState<string>('todas');
   const [searchQuery, setSearchQuery] = useState<string>('');
 
-  // Places catalog state (maintaining complete regional catalog of 297 places)
-  const [places, setPlaces] = useState<Place[]>(INITIAL_PLACES);
+  // Places catalog state (populated strictly from published backend records)
+  const [places, setPlaces] = useState<Place[]>([]);
   const [selectedPlace, setSelectedPlace] = useState<Place | null>(null);
 
   // Synchronized category change handler with detail view cleanup
@@ -185,22 +185,81 @@ function MainAppContent() {
     }
   }, [user?.id, isAuthLoading]);
 
-  // Load full regional catalog (297 verified places across La Libertad)
+  // Load all published places from the backend using pagination (respecting MAX_PUBLIC_PAGE_SIZE = 100)
   useEffect(() => {
-    fetch('/api/places')
-      .then((res) => res.json())
-      .then((data) => {
-        // Only update if backend successfully returns the full catalog (at least 297 places)
-        if (data.success && Array.isArray(data.data) && data.data.length >= INITIAL_PLACES.length) {
-          setPlaces(data.data);
-        } else {
-          setPlaces(INITIAL_PLACES);
+    if (currentRoute !== 'public') return;
+
+    const controller = new AbortController();
+
+    const loadPublishedPlaces = async () => {
+      try {
+        const PAGE_LIMIT = 100;
+        const firstRes = await fetch(`/api/places?page=1&limit=${PAGE_LIMIT}`, {
+          signal: controller.signal,
+        });
+        if (!firstRes.ok) {
+          throw new Error(`HTTP ${firstRes.status}`);
         }
-      })
-      .catch(() => {
-        setPlaces(INITIAL_PLACES);
-      });
-  }, []);
+        const firstData = await firstRes.json();
+        if (!firstData?.success || !Array.isArray(firstData.data)) {
+          throw new Error('Respuesta inválida del catálogo público');
+        }
+
+        const totalPages =
+          typeof firstData.totalPages === 'number' && firstData.totalPages > 1
+            ? firstData.totalPages
+            : 1;
+
+        const remainingPages =
+          totalPages > 1
+            ? await Promise.all(
+                Array.from({ length: totalPages - 1 }, async (_, index) => {
+                  const pageNumber = index + 2;
+                  const res = await fetch(`/api/places?page=${pageNumber}&limit=${PAGE_LIMIT}`, {
+                    signal: controller.signal,
+                  });
+                  if (!res.ok) {
+                    throw new Error(`HTTP ${res.status} en página ${pageNumber}`);
+                  }
+                  const data = await res.json();
+                  if (!data?.success || !Array.isArray(data.data)) {
+                    throw new Error(`Respuesta inválida en página ${pageNumber}`);
+                  }
+                  return data.data as Place[];
+                })
+              )
+            : [];
+
+        const seenIds = new Set<string>();
+        const allPublishedPlaces: Place[] = [];
+        for (const pageItems of [firstData.data as Place[], ...remainingPages]) {
+          for (const item of pageItems) {
+            if (!seenIds.has(item.id)) {
+              seenIds.add(item.id);
+              allPublishedPlaces.push(item);
+            }
+          }
+        }
+
+        if (!controller.signal.aborted) {
+          setPlaces(allPublishedPlaces);
+          setSelectedPlace((prev) =>
+            prev && !seenIds.has(prev.id) ? null : prev
+          );
+        }
+      } catch (err) {
+        if (err instanceof Error && err.name === 'AbortError') return;
+        if (!controller.signal.aborted) {
+          console.error('[Catalog] Error cargando lugares publicados desde el backend:', err);
+          setPlaces((prev) => (prev.length > 0 ? prev : INITIAL_PLACES));
+        }
+      }
+    };
+
+    void loadPublishedPlaces();
+
+    return () => controller.abort();
+  }, [currentRoute]);
 
   // ==========================================
   // TRIP CREATION & SWITCHING HANDLERS

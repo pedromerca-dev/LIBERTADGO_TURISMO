@@ -17,8 +17,17 @@ import { SubmitVideoSchema, CreatorProfileSchema } from './creatorsSchemas.ts';
 import { getCreatorsRepository } from './repositories/index.ts';
 import { requireAuth } from './authService.ts';
 import { parseAndValidateVideoUrl } from '../utils/videoUrlParser.ts';
-import { INITIAL_PLACES } from '../data/initialPlaces.ts';
-import { submissionRateLimiter, saveVideoRateLimiter, videoViewDeduplicator } from './rateLimiter.ts';
+import {
+  getPlaceRepository,
+  validatePlaceIdsForAssociation,
+  formatPlaceValidationError,
+} from './repositories/placeRepository.ts';
+import {
+  submissionRateLimiter,
+  saveVideoRateLimiter,
+  oembedRateLimiter,
+  videoViewDeduplicator,
+} from './rateLimiter.ts';
 
 import { getVideoPreview } from './oembedService.ts';
 
@@ -29,7 +38,7 @@ export const creatorsRouter = Router();
  * Safe video preview and metadata resolver for TikTok, YouTube, and Instagram.
  * Protected by strict domain allowlists, SSRF safeguards, timeouts, and response size limits.
  */
-creatorsRouter.get('/oembed', async (req: Request, res: Response) => {
+creatorsRouter.get('/oembed', oembedRateLimiter, async (req: Request, res: Response) => {
   const rawUrl = req.query.url;
   if (!rawUrl || typeof rawUrl !== 'string') {
     res.status(400).json({
@@ -206,35 +215,34 @@ creatorsRouter.post('/submissions', requireAuth, submissionRateLimiter, async (r
     );
 
     if (existing) {
-      if (existing.status === 'APPROVED') {
-        res.status(409).json({
-          success: false,
-          error: 'Este video ya se encuentra publicado y aprobado en LibertadGO.',
-        });
-        return;
-      }
-      if (existing.status === 'PENDING') {
-        res.status(409).json({
-          success: false,
-          error: 'Este video ya ha sido enviado y se encuentra en revisión en la bandeja de moderación.',
-        });
-        return;
-      }
-    }
-
-    // Verify places exist in tourist directory
-    const invalidPlaceIds = placeIds.filter((pId) =>
-      !INITIAL_PLACES.some((p) => p.id === pId)
-    );
-    if (invalidPlaceIds.length > 0) {
-      res.status(400).json({
+      const statusMessages: Record<string, string> = {
+        APPROVED: 'Este video ya se encuentra publicado y aprobado en RiyMo.',
+        PENDING: 'Este video ya ha sido enviado y se encuentra en revisión en la bandeja de moderación.',
+        OBSERVED: 'Este video ya fue registrado anteriormente y se encuentra observado por moderación.',
+        REJECTED: 'Este video ya fue registrado anteriormente y no fue aprobado en moderación.',
+        HIDDEN: 'Este video ya se encuentra registrado en el catálogo (actualmente oculto).',
+      };
+      res.status(409).json({
         success: false,
-        error: `Los siguientes lugares no existen en el catálogo turístico: ${invalidPlaceIds.join(', ')}`,
+        error:
+          statusMessages[existing.status] ||
+          `Este video ya se encuentra registrado con estado: ${existing.status}.`,
       });
       return;
     }
 
-    const uniquePlaceIds = Array.from(new Set(placeIds));
+    // Verify places exist and are PUBLISHED in the real catalog
+    const placeValidation = await validatePlaceIdsForAssociation(placeIds);
+    const placeValidationError = formatPlaceValidationError(placeValidation);
+    if (placeValidationError) {
+      res.status(400).json({
+        success: false,
+        error: placeValidationError,
+      });
+      return;
+    }
+
+    const uniquePlaceIds = placeValidation.uniqueIds;
     if (primaryPlaceId && uniquePlaceIds.length > 0 && !uniquePlaceIds.includes(primaryPlaceId)) {
       res.status(400).json({
         success: false,
@@ -271,7 +279,14 @@ creatorsRouter.post('/submissions', requireAuth, submissionRateLimiter, async (r
       data: submission,
       message: 'Video enviado exitosamente. Tu publicación está en revisión por el equipo de moderación.',
     });
-  } catch (err) {
+  } catch (err: any) {
+    if (err?.code === '23505') {
+      res.status(409).json({
+        success: false,
+        error: 'Este video ya se encuentra registrado en la plataforma.',
+      });
+      return;
+    }
     console.error('[Creators Error] Error submitting video:', err);
     res.status(500).json({ success: false, error: 'Error interno al enviar la publicación' });
   }
@@ -405,6 +420,15 @@ creatorsRouter.post('/videos/:id/save', requireAuth, saveVideoRateLimiter, async
 creatorsRouter.get('/places/:placeId/videos', async (req: Request, res: Response) => {
   const repo = getCreatorsRepository();
   try {
+    const place = await getPlaceRepository().getPlaceById(req.params.placeId);
+    if (!place || place.status !== 'PUBLISHED') {
+      res.status(404).json({
+        success: false,
+        error: 'Lugar turístico no encontrado o no disponible públicamente',
+      });
+      return;
+    }
+
     const videos = await repo.getVideosForPlace(req.params.placeId);
     const sanitizedVideos = videos.map((v) => sanitizePublicVideo(v, req));
     res.json({

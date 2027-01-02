@@ -8,7 +8,17 @@ import {
   AdminUpdateVideoPlacesSchema,
 } from './creatorsSchemas.ts';
 import { getCreatorsRepository, getAuthRepository, ICreatorsRepository } from './repositories/index.ts';
-import { getPlaceRepository, IPlaceRepository } from './repositories/placeRepository.ts';
+import {
+  AdminCreatorFilters,
+  AdminCreatorSortBy,
+  CreatorAuditUnavailableError,
+} from './repositories/interfaces.ts';
+import {
+  getPlaceRepository,
+  IPlaceRepository,
+  validatePlaceIdsForAssociation,
+  formatPlaceValidationError,
+} from './repositories/placeRepository.ts';
 import { requireAuth, requireAdmin } from './authService.ts';
 import {
   ModerationStatus,
@@ -24,8 +34,12 @@ import { parseAndValidateVideoUrl } from '../utils/videoUrlParser.ts';
 import {
   uploadCreatorAvatar,
   deleteAvatar,
+  uploadPlaceImage,
+  deletePlaceImage,
+  resolvePlaceImageDeletionTarget,
   getR2ConfigStatus,
   MAX_AVATAR_SIZE_BYTES,
+  MAX_IMAGE_SIZE_BYTES,
   ALLOWED_MIME_TYPES,
 } from './services/storageService.ts';
 import { MergeDuplicatesSchema } from './placesSchemas.ts';
@@ -68,7 +82,13 @@ async function buildUnifiedAuditEntries(
 ): Promise<UnifiedAuditEntry[]> {
   const [placeLogs, creatorLogs, videoLogs, placesResult] = await Promise.all([
     placeRepo.getAuditLogs('all', 250),
-    creatorsRepo.getCreatorAuditLogs('all', 250),
+    creatorsRepo.getCreatorAuditLogs('all', 250).catch((err) => {
+      if (err instanceof CreatorAuditUnavailableError) {
+        console.warn('[Admin Audit] creator_audit_logs no disponible en PostgreSQL; se omiten logs de creadores sin usar respaldo en memoria.');
+        return [];
+      }
+      throw err;
+    }),
     creatorsRepo.getAllModerationLogs(250),
     placeRepo.listPlaces({ limit: 500 }),
   ]);
@@ -540,7 +560,7 @@ adminRouter.get('/metrics', async (_req: Request, res: Response) => {
 
 adminRouter.get('/moderation/queue', async (req: Request, res: Response) => {
   const repo = getCreatorsRepository();
-  const rawStatus = typeof req.query.status === 'string' ? req.query.status : 'ALL';
+  const rawStatus = typeof req.query.status === 'string' ? req.query.status.trim().toUpperCase() : 'ALL';
   const validStatuses: ModerationStatus[] = ['PENDING', 'APPROVED', 'OBSERVED', 'REJECTED', 'HIDDEN'];
   const statusFilter: ModerationStatus | 'ALL' = rawStatus === 'ALL'
     ? 'ALL'
@@ -548,21 +568,38 @@ adminRouter.get('/moderation/queue', async (req: Request, res: Response) => {
       ? rawStatus as ModerationStatus
       : 'ALL';
 
-  try {
-    let queue;
-    if (statusFilter === 'ALL') {
-      const batches = await Promise.all(validStatuses.map((status) => repo.listModerationQueue(status)));
-      queue = batches.flat();
-    } else {
-      queue = await repo.listModerationQueue(statusFilter);
-    }
+  const platform = typeof req.query.platform === 'string' ? req.query.platform.trim() : undefined;
+  const localityId = typeof req.query.localityId === 'string' ? req.query.localityId.trim() : undefined;
+  const category = typeof req.query.category === 'string' ? req.query.category.trim() : undefined;
+  const rawHasCreator = typeof req.query.hasCreator === 'string' ? req.query.hasCreator.trim().toLowerCase() : 'all';
+  const hasCreator: 'all' | 'linked' | 'external' =
+    rawHasCreator === 'linked' || rawHasCreator === 'external' ? rawHasCreator : 'all';
+  const rawHasThumbnail = typeof req.query.hasThumbnail === 'string' ? req.query.hasThumbnail.trim().toLowerCase() : 'all';
+  const hasThumbnail: 'all' | 'with' | 'without' =
+    rawHasThumbnail === 'with' || rawHasThumbnail === 'without' ? rawHasThumbnail : 'all';
+  const q = typeof req.query.q === 'string' ? req.query.q.trim() : undefined;
+  const page = Math.max(1, Math.floor(Number(req.query.page) || 1));
+  const limit = Math.min(50, Math.max(1, Math.floor(Number(req.query.limit) || 12)));
 
-    const videoIds = queue.map((v) => v.id);
+  try {
+    const result = await repo.queryModerationQueue({
+      status: statusFilter,
+      platform: platform && platform !== 'ALL' ? platform : undefined,
+      localityId: localityId && localityId !== 'ALL' ? localityId : undefined,
+      category: category && category !== 'ALL' ? category : undefined,
+      hasCreator,
+      hasThumbnail,
+      q: q || undefined,
+      page,
+      limit,
+    });
+
+    const videoIds = result.videos.map((v) => v.id);
     const placesMap = typeof repo.getPlacesForVideos === 'function'
       ? await repo.getPlacesForVideos(videoIds)
       : null;
 
-    const enriched = await Promise.all(queue.map(async (v) => ({
+    const enriched = await Promise.all(result.videos.map(async (v) => ({
       ...v,
       places: placesMap ? (placesMap[v.id] || []) : await repo.getPlacesForVideo(v.id),
     })));
@@ -571,6 +608,11 @@ adminRouter.get('/moderation/queue', async (req: Request, res: Response) => {
       success: true,
       data: enriched,
       count: enriched.length,
+      total: result.total,
+      page: result.page,
+      limit: result.limit,
+      totalPages: result.totalPages,
+      countsByStatus: result.countsByStatus,
       status: statusFilter,
     });
   } catch (err) {
@@ -602,13 +644,80 @@ adminRouter.post('/moderation/:id/action', async (req: Request, res: Response) =
     }
 
     const previousStatus = submission.status;
-    const actionToStatusMap: Record<'APPROVE' | 'REJECT' | 'OBSERVE' | 'HIDE', ModerationStatus> = {
-      APPROVE: 'APPROVED', REJECT: 'REJECTED', OBSERVE: 'OBSERVED', HIDE: 'HIDDEN',
+
+    // Enforce explicit moderation state transitions
+    if (action === 'RESTORE' && previousStatus !== 'HIDDEN') {
+      res.status(400).json({
+        success: false,
+        error: `Solo se pueden restaurar videos en estado HIDDEN (oculto). Estado actual: ${previousStatus}.`,
+      });
+      return;
+    }
+    if (action === 'APPROVE' && previousStatus === 'HIDDEN') {
+      res.status(400).json({
+        success: false,
+        error: 'Los videos ocultos deben reactivarse mediante la acción explícita «Restaurar video» (RESTORE).',
+      });
+      return;
+    }
+    if (action === 'APPROVE' && previousStatus === 'APPROVED') {
+      res.status(400).json({
+        success: false,
+        error: 'Este video ya se encuentra aprobado y visible públicamente.',
+      });
+      return;
+    }
+    if (action === 'HIDE' && previousStatus !== 'APPROVED') {
+      res.status(400).json({
+        success: false,
+        error: `Solo se pueden ocultar videos que estén actualmente publicados (APPROVED). Estado actual: ${previousStatus}.`,
+      });
+      return;
+    }
+    if (action === 'OBSERVE' && previousStatus === 'OBSERVED') {
+      res.status(400).json({
+        success: false,
+        error: 'Este video ya se encuentra en estado OBSERVED.',
+      });
+      return;
+    }
+    if (action === 'REJECT' && previousStatus === 'REJECTED') {
+      res.status(400).json({
+        success: false,
+        error: 'Este video ya se encuentra en estado REJECTED.',
+      });
+      return;
+    }
+
+    const actionToStatusMap: Record<'APPROVE' | 'REJECT' | 'OBSERVE' | 'HIDE' | 'RESTORE', ModerationStatus> = {
+      APPROVE: 'APPROVED',
+      REJECT: 'REJECTED',
+      OBSERVE: 'OBSERVED',
+      HIDE: 'HIDDEN',
+      RESTORE: 'APPROVED',
     };
     const newStatus = actionToStatusMap[action];
-    const validPlaceIds = verifiedPlaceIds && Array.isArray(verifiedPlaceIds)
-      ? verifiedPlaceIds.filter((pId) => INITIAL_PLACES.some((p) => p.id === pId))
-      : undefined;
+    const resolvedReason =
+      reason && reason.trim().length > 0
+        ? reason.trim()
+        : action === 'RESTORE'
+        ? 'Video restaurado al catálogo público desde estado oculto.'
+        : action === 'APPROVE'
+        ? 'Aprobado por el equipo editorial.'
+        : null;
+    const resolvedInternalNotes =
+      internalNotes && internalNotes.trim().length > 0 ? internalNotes.trim() : null;
+
+    let validPlaceIds: string[] | undefined = undefined;
+    if (verifiedPlaceIds && Array.isArray(verifiedPlaceIds)) {
+      const placeValidation = await validatePlaceIdsForAssociation(verifiedPlaceIds);
+      const placeValidationError = formatPlaceValidationError(placeValidation);
+      if (placeValidationError) {
+        res.status(400).json({ success: false, error: placeValidationError });
+        return;
+      }
+      validPlaceIds = placeValidation.uniqueIds;
+    }
 
     const auditPayload: ModerationAuditPayload = {
       adminUserId: req.user.userId,
@@ -616,20 +725,28 @@ adminRouter.post('/moderation/:id/action', async (req: Request, res: Response) =
       action,
       previousStatus,
       newStatus,
-      reason: reason || null,
-      internalNotes: internalNotes || null,
+      reason: resolvedReason,
+      internalNotes: resolvedInternalNotes,
     };
 
     const updated = await repo.updateSubmissionStatus(
       submission.id,
       newStatus,
-      reason || null,
+      resolvedReason,
       req.user.userId,
       auditPayload,
       validPlaceIds
     );
 
-    res.json({ success: true, data: updated, message: `Publicación moderada con éxito. Estado: ${newStatus}` });
+    const successMessages: Record<'APPROVE' | 'REJECT' | 'OBSERVE' | 'HIDE' | 'RESTORE', string> = {
+      APPROVE: 'Video aprobado y publicado correctamente.',
+      OBSERVE: 'Video marcado como observado.',
+      REJECT: 'Video rechazado correctamente.',
+      HIDE: 'Video ocultado del catálogo público.',
+      RESTORE: 'Video restaurado correctamente. Ya vuelve a estar disponible públicamente.',
+    };
+
+    res.json({ success: true, data: updated, message: successMessages[action] });
   } catch (err) {
     console.error('[Admin Error] Error performing moderation action:', err);
     res.status(500).json({ success: false, error: 'Error interno al procesar acción de moderación' });
@@ -660,12 +777,6 @@ adminRouter.put('/moderation/:id/places', async (req: Request, res: Response) =>
   }
 
   const { placeIds, primaryPlaceId } = parseResult.data;
-  const invalidPlaceIds = placeIds.filter((pId) => !INITIAL_PLACES.some((p) => p.id === pId));
-  if (invalidPlaceIds.length > 0) {
-    res.status(400).json({ success: false, error: `Los siguientes lugares no existen en el catálogo turístico: ${invalidPlaceIds.join(', ')}` });
-    return;
-  }
-
   const uniquePlaceIds = Array.from(new Set(placeIds));
   if (primaryPlaceId && uniquePlaceIds.length > 0 && !uniquePlaceIds.includes(primaryPlaceId)) {
     res.status(400).json({ success: false, error: 'El lugar principal debe pertenecer a la lista de lugares asociados' });
@@ -681,7 +792,15 @@ adminRouter.put('/moderation/:id/places', async (req: Request, res: Response) =>
     }
 
     const previousPlaces = await repo.getPlacesForVideo(req.params.id);
-    await repo.associatePlaces(req.params.id, uniquePlaceIds, primaryPlaceId);
+    const existingPlaceIdsSet = new Set(previousPlaces.map((p) => p.id));
+    const placeValidation = await validatePlaceIdsForAssociation(uniquePlaceIds, existingPlaceIdsSet);
+    const placeValidationError = formatPlaceValidationError(placeValidation);
+    if (placeValidationError) {
+      res.status(400).json({ success: false, error: placeValidationError });
+      return;
+    }
+
+    await repo.associatePlaces(req.params.id, placeValidation.uniqueIds, primaryPlaceId);
     const updatedPlaces = await repo.getPlacesForVideo(req.params.id);
 
     const addedPlaceIds = uniquePlaceIds.filter((id) => !previousPlaces.some((p) => p.id === id));
@@ -740,13 +859,14 @@ adminRouter.post('/videos', async (req: Request, res: Response) => {
       return;
     }
 
-    const invalidPlaceIds = placeIds.filter((pId) => !INITIAL_PLACES.some((p) => p.id === pId));
-    if (invalidPlaceIds.length > 0) {
-      res.status(400).json({ success: false, error: `Los siguientes lugares no existen en el catálogo turístico: ${invalidPlaceIds.join(', ')}` });
+    const placeValidation = await validatePlaceIdsForAssociation(placeIds);
+    const placeValidationError = formatPlaceValidationError(placeValidation);
+    if (placeValidationError) {
+      res.status(400).json({ success: false, error: placeValidationError });
       return;
     }
 
-    const uniquePlaceIds = Array.from(new Set(placeIds));
+    const uniquePlaceIds = placeValidation.uniqueIds;
     if (primaryPlaceId && uniquePlaceIds.length > 0 && !uniquePlaceIds.includes(primaryPlaceId)) {
       res.status(400).json({ success: false, error: 'El lugar principal debe pertenecer a la lista de lugares asociados' });
       return;
@@ -788,7 +908,14 @@ adminRouter.post('/videos', async (req: Request, res: Response) => {
     );
 
     res.status(201).json({ success: true, data: submission, message: 'Video registrado y enviado a revisión' });
-  } catch (err) {
+  } catch (err: any) {
+    if (err?.code === '23505') {
+      res.status(409).json({
+        success: false,
+        error: 'Este video ya se encuentra registrado en el catálogo.',
+      });
+      return;
+    }
     console.error('[Admin Error] Error creating video:', err);
     res.status(500).json({ success: false, error: 'Error interno al registrar el video' });
   }
@@ -814,18 +941,32 @@ adminRouter.put('/videos/:id', async (req: Request, res: Response) => {
       return;
     }
 
-    const { placeIds, primaryPlaceId, ...updateFields } = parseResult.data;
-    const previousPlaces = await repo.getPlacesForVideo(req.params.id);
+    const { placeIds, primaryPlaceId, status: requestedStatus, ...updateFields } = parseResult.data;
 
-    if (placeIds !== undefined) {
-      const invalidPlaceIds = placeIds.filter((pId) => !INITIAL_PLACES.some((p) => p.id === pId));
-      if (invalidPlaceIds.length > 0) {
-        res.status(400).json({ success: false, error: `Los siguientes lugares no existen en el catálogo turístico: ${invalidPlaceIds.join(', ')}` });
-        return;
-      }
+    // Prevent silent status transitions via PUT /api/admin/videos/:id
+    if (requestedStatus !== undefined && requestedStatus !== existing.status) {
+      res.status(400).json({
+        success: false,
+        error:
+          'El estado de moderación no puede modificarse directamente desde la edición de metadatos. Utiliza el flujo de moderación (Aprobar, Observar, Rechazar, Ocultar o Restaurar) para conservar la trazabilidad.',
+      });
+      return;
     }
 
-    const uniquePlaceIds = placeIds !== undefined ? Array.from(new Set(placeIds)) : undefined;
+    const previousPlaces = await repo.getPlacesForVideo(req.params.id);
+
+    let uniquePlaceIds: string[] | undefined = undefined;
+    if (placeIds !== undefined) {
+      const existingPlaceIdsSet = new Set(previousPlaces.map((p) => p.id));
+      const placeValidation = await validatePlaceIdsForAssociation(placeIds, existingPlaceIdsSet);
+      const placeValidationError = formatPlaceValidationError(placeValidation);
+      if (placeValidationError) {
+        res.status(400).json({ success: false, error: placeValidationError });
+        return;
+      }
+      uniquePlaceIds = placeValidation.uniqueIds;
+    }
+
     if (uniquePlaceIds !== undefined && primaryPlaceId && !uniquePlaceIds.includes(primaryPlaceId)) {
       res.status(400).json({ success: false, error: 'El lugar principal debe pertenecer a la lista de lugares asociados' });
       return;
@@ -846,13 +987,12 @@ adminRouter.put('/videos/:id', async (req: Request, res: Response) => {
     }
     if (primaryPlaceId !== undefined) changedFields.push('primaryPlaceId');
 
-    const resultingStatus = updateFields.status || existing.status;
     const auditPayload: ModerationAuditPayload = {
       adminUserId: req.user.userId,
       adminName: req.user.name,
       action: 'UPDATE',
       previousStatus: existing.status,
-      newStatus: resultingStatus,
+      newStatus: existing.status,
       reason: 'Edición administrativa de metadatos o lugares asociados',
       internalNotes: `Modificado por ${req.user.name}.${placeChangeSummary}`,
       changedFields: changedFields.length > 0 ? changedFields : null,
@@ -866,11 +1006,172 @@ adminRouter.put('/videos/:id', async (req: Request, res: Response) => {
   }
 });
 
-adminRouter.get('/creators', async (_req: Request, res: Response) => {
+const VALID_CREATOR_PLATFORMS = new Set(['tiktok', 'instagram', 'youtube']);
+const VALID_CREATOR_SORT_BY = new Set<AdminCreatorSortBy>([
+  'displayName',
+  'createdAt',
+  'updatedAt',
+  'totalApprovedVideos',
+]);
+
+function parseOptionalBoolFilter(raw: unknown): boolean | 'ALL' {
+  if (raw === 'true' || raw === true) return true;
+  if (raw === 'false' || raw === false) return false;
+  return 'ALL';
+}
+
+function normalizeUserIdInput(raw: string | null | undefined): string | null {
+  if (raw === undefined || raw === null) return null;
+  const trimmed = raw.trim();
+  return trimmed.length > 0 ? trimmed : null;
+}
+
+function buildCreatorChangeSummary(
+  existing: {
+    displayName: string;
+    handle: string;
+    isPublic: boolean;
+    isVerified: boolean;
+    userId: string | null;
+    avatarUrl?: string | null;
+    tiktokFollowers?: number | null;
+    instagramFollowers?: number | null;
+    youtubeSubscribers?: number | null;
+  },
+  updated: {
+    displayName: string;
+    handle: string;
+    isPublic: boolean;
+    isVerified: boolean;
+    userId: string | null;
+    avatarUrl?: string | null;
+    tiktokFollowers?: number | null;
+    instagramFollowers?: number | null;
+    youtubeSubscribers?: number | null;
+  },
+  changedKeys: string[]
+): { action: 'UPDATE' | 'VISIBILITY_CHANGE'; summary: string } {
+  if (changedKeys.length === 1 && changedKeys[0] === 'isPublic') {
+    return {
+      action: 'VISIBILITY_CHANGE',
+      summary: `Cambiado estado de visibilidad a ${updated.isPublic ? 'PÚBLICO' : 'OCULTO'} para @${updated.handle}.`,
+    };
+  }
+  if (changedKeys.length === 1 && changedKeys[0] === 'isVerified') {
+    return {
+      action: 'UPDATE',
+      summary: updated.isVerified
+        ? `Otorgada verificación oficial al creador @${updated.handle}.`
+        : `Retirada verificación oficial del creador @${updated.handle}.`,
+    };
+  }
+  if (changedKeys.length === 1 && changedKeys[0] === 'userId') {
+    return {
+      action: 'UPDATE',
+      summary: updated.userId
+        ? `Vinculada cuenta de usuario (${updated.userId}) al perfil @${updated.handle}.`
+        : `Desvinculada la cuenta de usuario del perfil @${updated.handle}. Ahora es un perfil independiente.`,
+    };
+  }
+
+  const notes: string[] = [];
+  if (existing.isPublic !== updated.isPublic) {
+    notes.push(`visibilidad: ${updated.isPublic ? 'PÚBLICO' : 'OCULTO'}`);
+  }
+  if (existing.isVerified !== updated.isVerified) {
+    notes.push(`verificación: ${updated.isVerified ? 'VERIFICADO' : 'NO VERIFICADO'}`);
+  }
+  if (existing.userId !== updated.userId) {
+    notes.push(updated.userId ? `cuenta vinculada: ${updated.userId}` : 'cuenta desvinculada');
+  }
+  if ((existing.avatarUrl || null) !== (updated.avatarUrl || null)) {
+    notes.push(updated.avatarUrl ? 'fotografía actualizada' : 'fotografía retirada');
+  }
+  if ((existing.tiktokFollowers ?? null) !== (updated.tiktokFollowers ?? null)) {
+    notes.push(`TikTok: ${updated.tiktokFollowers ?? 'sin dato'}`);
+  }
+  if ((existing.instagramFollowers ?? null) !== (updated.instagramFollowers ?? null)) {
+    notes.push(`Instagram: ${updated.instagramFollowers ?? 'sin dato'}`);
+  }
+  if ((existing.youtubeSubscribers ?? null) !== (updated.youtubeSubscribers ?? null)) {
+    notes.push(`YouTube: ${updated.youtubeSubscribers ?? 'sin dato'}`);
+  }
+  const suffix = notes.length > 0 ? ` — ${notes.join('; ')}` : '';
+  return {
+    action: 'UPDATE',
+    summary: `Actualizado perfil de creador @${updated.handle} (${changedKeys.join(', ')})${suffix}.`,
+  };
+}
+
+// Dedicated selector endpoint for P1 VideoEditorModal & dropdown consumers
+adminRouter.get('/creators/options', async (_req: Request, res: Response) => {
   try {
     const repo = getCreatorsRepository();
     const creators = await repo.listAllCreators();
     res.json({ success: true, data: creators, total: creators.length });
+  } catch (err) {
+    console.error('[Admin Error] Error listing creator selector options:', err);
+    res.status(500).json({ success: false, error: 'Error al consultar perfiles de creadores' });
+  }
+});
+
+adminRouter.get('/creators', async (req: Request, res: Response) => {
+  try {
+    const repo = getCreatorsRepository();
+    const query = req.query as Record<string, unknown>;
+    const wantsSelector = query.mode === 'selector';
+    const hasDirectoryParams =
+      query.page !== undefined ||
+      query.limit !== undefined ||
+      query.q !== undefined ||
+      query.platform !== undefined ||
+      query.isVerified !== undefined ||
+      query.isPublic !== undefined ||
+      query.hasAvatar !== undefined ||
+      query.hasUserLink !== undefined ||
+      query.hasApprovedVideos !== undefined ||
+      query.sortBy !== undefined ||
+      query.sortOrder !== undefined;
+
+    if (wantsSelector || !hasDirectoryParams) {
+      const creators = await repo.listAllCreators();
+      res.json({ success: true, data: creators, total: creators.length });
+      return;
+    }
+
+    const rawPlatform = typeof query.platform === 'string' ? query.platform.toLowerCase() : 'all';
+    const rawHasAvatar = typeof query.hasAvatar === 'string' ? query.hasAvatar : 'all';
+    const rawHasUserLink = typeof query.hasUserLink === 'string' ? query.hasUserLink : 'all';
+    const rawHasApprovedVideos = typeof query.hasApprovedVideos === 'string' ? query.hasApprovedVideos : 'all';
+    const rawSortBy = typeof query.sortBy === 'string' ? (query.sortBy as AdminCreatorSortBy) : 'totalApprovedVideos';
+
+    const filters: AdminCreatorFilters = {
+      q: typeof query.q === 'string' ? query.q : undefined,
+      platform: VALID_CREATOR_PLATFORMS.has(rawPlatform)
+        ? (rawPlatform as AdminCreatorFilters['platform'])
+        : 'ALL',
+      isVerified: parseOptionalBoolFilter(query.isVerified),
+      isPublic: parseOptionalBoolFilter(query.isPublic),
+      hasAvatar: rawHasAvatar === 'with' || rawHasAvatar === 'without' ? rawHasAvatar : 'all',
+      hasUserLink: rawHasUserLink === 'linked' || rawHasUserLink === 'independent' ? rawHasUserLink : 'all',
+      hasApprovedVideos:
+        rawHasApprovedVideos === 'with' || rawHasApprovedVideos === 'without' ? rawHasApprovedVideos : 'all',
+      sortBy: VALID_CREATOR_SORT_BY.has(rawSortBy) ? rawSortBy : 'totalApprovedVideos',
+      sortOrder: query.sortOrder === 'asc' ? 'asc' : 'desc',
+      page: query.page ? Number(query.page) : 1,
+      limit: query.limit ? Number(query.limit) : 12,
+    };
+
+    const result = await repo.queryAdminCreators(filters);
+    res.json({
+      success: true,
+      data: result.creators,
+      total: result.total,
+      page: result.page,
+      limit: result.limit,
+      totalPages: result.totalPages,
+      summary: result.summary,
+    });
   } catch (err) {
     console.error('[Admin Error] Error listing creators:', err);
     res.status(500).json({ success: false, error: 'Error al consultar directorio de creadores' });
@@ -888,15 +1189,38 @@ adminRouter.post('/creators', async (req: Request, res: Response) => {
     return;
   }
   const repo = getCreatorsRepository();
+  const authRepo = getAuthRepository();
   try {
     const existing = await repo.findCreatorProfileByHandle(parseResult.data.handle);
     if (existing) {
       res.status(409).json({ success: false, error: `El identificador @${parseResult.data.handle} ya está registrado` });
       return;
     }
-    const hasAudienceData = parseResult.data.tiktokFollowers !== undefined || parseResult.data.instagramFollowers !== undefined || parseResult.data.youtubeSubscribers !== undefined;
+
+    const normalizedUserId = normalizeUserIdInput(parseResult.data.userId);
+    if (normalizedUserId) {
+      const targetUser = await authRepo.findUserById(normalizedUserId);
+      if (!targetUser) {
+        res.status(400).json({ success: false, error: 'La cuenta de usuario seleccionada no existe' });
+        return;
+      }
+      const alreadyLinked = await repo.findCreatorProfileByUserId(normalizedUserId);
+      if (alreadyLinked) {
+        res.status(409).json({
+          success: false,
+          error: `Esta cuenta de usuario ya está vinculada al creador @${alreadyLinked.handle}`,
+        });
+        return;
+      }
+    }
+
+    const hasAudienceData =
+      parseResult.data.tiktokFollowers != null ||
+      parseResult.data.instagramFollowers != null ||
+      parseResult.data.youtubeSubscribers != null;
+
     const profile = await repo.createCreatorProfile({
-      userId: null,
+      userId: normalizedUserId,
       handle: parseResult.data.handle,
       displayName: parseResult.data.displayName,
       bio: parseResult.data.bio || null,
@@ -912,18 +1236,50 @@ adminRouter.post('/creators', async (req: Request, res: Response) => {
       isPublic: parseResult.data.isPublic ?? true,
       isVerified: parseResult.data.isVerified ?? false,
     });
-    await repo.addCreatorAuditLog({
-      creatorId: profile.id,
-      creatorHandle: profile.handle,
-      adminUserId: req.user.userId,
-      adminName: req.user.name,
-      action: 'CREATE',
-      previousData: null,
-      newData: profile,
-      changeSummary: `Creado perfil de creador @${profile.handle} (${profile.displayName}) con plataforma ${profile.primaryPlatform}.`,
+
+    let auditPersisted = true;
+    let auditWarning: string | undefined;
+    try {
+      await repo.addCreatorAuditLog({
+        creatorId: profile.id,
+        creatorHandle: profile.handle,
+        adminUserId: req.user.userId,
+        adminName: req.user.name,
+        action: 'CREATE',
+        previousData: null,
+        newData: profile,
+        changeSummary: `Creado perfil de creador @${profile.handle} (${profile.displayName}) con plataforma ${profile.primaryPlatform}${normalizedUserId ? ` vinculado a usuario ${normalizedUserId}` : ' como perfil independiente'}.`,
+      });
+    } catch (auditErr) {
+      if (auditErr instanceof CreatorAuditUnavailableError) {
+        auditPersisted = false;
+        auditWarning = auditErr.message;
+        console.warn('[Admin Audit]', auditErr.message);
+      } else {
+        throw auditErr;
+      }
+    }
+
+    res.status(201).json({
+      success: true,
+      data: profile,
+      auditPersisted,
+      ...(auditWarning ? { auditWarning } : {}),
+      message: auditPersisted
+        ? 'Perfil de creador registrado exitosamente'
+        : 'Perfil registrado. Aviso: la auditoría persistente no se guardó porque creator_audit_logs aún no existe en PostgreSQL.',
     });
-    res.status(201).json({ success: true, data: profile, message: 'Perfil de creador registrado exitosamente' });
-  } catch (err) {
+  } catch (err: any) {
+    if (err?.code === '23505') {
+      const detail = String(err?.constraint || err?.detail || '').toLowerCase();
+      res.status(409).json({
+        success: false,
+        error: detail.includes('user_id')
+          ? 'Esta cuenta de usuario ya está vinculada a otro perfil de creador'
+          : `El identificador @${parseResult.data.handle} ya está registrado`,
+      });
+      return;
+    }
     console.error('[Admin Error] Error registering creator profile:', err);
     res.status(500).json({ success: false, error: 'Error interno al registrar perfil de creador' });
   }
@@ -940,6 +1296,7 @@ adminRouter.put('/creators/:id', async (req: Request, res: Response) => {
     return;
   }
   const repo = getCreatorsRepository();
+  const authRepo = getAuthRepository();
   try {
     const existing = await repo.findCreatorProfileById(req.params.id);
     if (!existing) {
@@ -953,26 +1310,146 @@ adminRouter.put('/creators/:id', async (req: Request, res: Response) => {
         return;
       }
     }
-    const updatedProfile = await repo.updateCreatorProfile(req.params.id, parseResult.data);
+
+    const updatePayload: Record<string, any> = { ...parseResult.data };
+    if (Object.prototype.hasOwnProperty.call(parseResult.data, 'userId')) {
+      const normalizedUserId = normalizeUserIdInput(parseResult.data.userId);
+      if (normalizedUserId && normalizedUserId !== existing.userId) {
+        const targetUser = await authRepo.findUserById(normalizedUserId);
+        if (!targetUser) {
+          res.status(400).json({ success: false, error: 'La cuenta de usuario seleccionada no existe' });
+          return;
+        }
+        const linkedProfile = await repo.findCreatorProfileByUserId(normalizedUserId);
+        if (linkedProfile && linkedProfile.id !== existing.id) {
+          res.status(409).json({
+            success: false,
+            error: `Esta cuenta de usuario ya está vinculada al creador @${linkedProfile.handle}`,
+          });
+          return;
+        }
+      }
+      updatePayload.userId = normalizedUserId;
+    }
+
+    if (Object.prototype.hasOwnProperty.call(parseResult.data, 'avatarUrl')) {
+      updatePayload.avatarUrl = parseResult.data.avatarUrl || null;
+    }
+
+    const audienceChanged =
+      (Object.prototype.hasOwnProperty.call(parseResult.data, 'tiktokFollowers') &&
+        (existing.tiktokFollowers ?? null) !== (parseResult.data.tiktokFollowers ?? null)) ||
+      (Object.prototype.hasOwnProperty.call(parseResult.data, 'instagramFollowers') &&
+        (existing.instagramFollowers ?? null) !== (parseResult.data.instagramFollowers ?? null)) ||
+      (Object.prototype.hasOwnProperty.call(parseResult.data, 'youtubeSubscribers') &&
+        (existing.youtubeSubscribers ?? null) !== (parseResult.data.youtubeSubscribers ?? null));
+
+    if (
+      audienceChanged &&
+      !Object.prototype.hasOwnProperty.call(parseResult.data, 'audienceUpdatedAt')
+    ) {
+      const nextTiktok = Object.prototype.hasOwnProperty.call(parseResult.data, 'tiktokFollowers')
+        ? parseResult.data.tiktokFollowers ?? null
+        : existing.tiktokFollowers ?? null;
+      const nextInstagram = Object.prototype.hasOwnProperty.call(parseResult.data, 'instagramFollowers')
+        ? parseResult.data.instagramFollowers ?? null
+        : existing.instagramFollowers ?? null;
+      const nextYoutube = Object.prototype.hasOwnProperty.call(parseResult.data, 'youtubeSubscribers')
+        ? parseResult.data.youtubeSubscribers ?? null
+        : existing.youtubeSubscribers ?? null;
+      updatePayload.audienceUpdatedAt =
+        nextTiktok !== null || nextInstagram !== null || nextYoutube !== null
+          ? new Date().toISOString()
+          : null;
+    }
+
+    const updatedProfile = await repo.updateCreatorProfile(req.params.id, updatePayload);
     if (!updatedProfile) {
       res.status(404).json({ success: false, error: 'No se pudo actualizar el perfil de creador' });
       return;
     }
-    const isVisibilityOnly = Object.keys(parseResult.data).length === 1 && parseResult.data.isPublic !== undefined;
-    await repo.addCreatorAuditLog({
-      creatorId: updatedProfile.id,
-      creatorHandle: updatedProfile.handle,
-      adminUserId: req.user.userId,
-      adminName: req.user.name,
-      action: isVisibilityOnly ? 'VISIBILITY_CHANGE' : 'UPDATE',
-      previousData: existing,
-      newData: updatedProfile,
-      changeSummary: isVisibilityOnly
-        ? `Cambiado estado de visibilidad a ${parseResult.data.isPublic ? 'PÚBLICO' : 'OCULTO'} para @${updatedProfile.handle}.`
-        : `Actualizado perfil de creador @${updatedProfile.handle} (${Object.keys(parseResult.data).join(', ')}).`,
+
+    // Safe cleanup of replaced/removed avatar ONLY after DB update succeeds and ONLY if no other profile shares it
+    let avatarCleanup: { attempted: boolean; deleted: boolean; reason?: string } = {
+      attempted: false,
+      deleted: false,
+    };
+    const previousAvatar = existing.avatarUrl?.trim() || null;
+    const nextAvatar = updatedProfile.avatarUrl?.trim() || null;
+    if (previousAvatar && previousAvatar !== nextAvatar) {
+      const allProfiles = await repo.listAllCreators();
+      const stillReferenced = allProfiles.some(
+        (c) => c.id !== updatedProfile.id && (c.avatarUrl?.trim() || null) === previousAvatar
+      );
+      if (stillReferenced) {
+        avatarCleanup = {
+          attempted: false,
+          deleted: false,
+          reason: 'La imagen sigue referenciada por otro perfil de creador',
+        };
+      } else {
+        const deleted = await deleteAvatar(previousAvatar);
+        avatarCleanup = {
+          attempted: true,
+          deleted,
+          reason: deleted ? undefined : 'La imagen anterior era externa o no pertenecía al prefijo gestionado avatars/',
+        };
+      }
+    }
+
+    const changedKeys = Object.keys(updatePayload).filter(
+      (k) => updatePayload[k] !== undefined && ((existing as any)[k] ?? null) !== (updatePayload[k] ?? null)
+    );
+    const { action, summary } = buildCreatorChangeSummary(
+      existing,
+      updatedProfile,
+      changedKeys.length > 0 ? changedKeys : Object.keys(updatePayload)
+    );
+
+    let auditPersisted = true;
+    let auditWarning: string | undefined;
+    try {
+      await repo.addCreatorAuditLog({
+        creatorId: updatedProfile.id,
+        creatorHandle: updatedProfile.handle,
+        adminUserId: req.user.userId,
+        adminName: req.user.name,
+        action,
+        previousData: existing,
+        newData: updatedProfile,
+        changeSummary: summary,
+      });
+    } catch (auditErr) {
+      if (auditErr instanceof CreatorAuditUnavailableError) {
+        auditPersisted = false;
+        auditWarning = auditErr.message;
+        console.warn('[Admin Audit]', auditErr.message);
+      } else {
+        throw auditErr;
+      }
+    }
+
+    res.json({
+      success: true,
+      data: updatedProfile,
+      avatarCleanup,
+      auditPersisted,
+      ...(auditWarning ? { auditWarning } : {}),
+      message: auditPersisted
+        ? 'Perfil de creador actualizado exitosamente'
+        : 'Perfil actualizado. Aviso: la auditoría persistente no se guardó porque creator_audit_logs aún no existe en PostgreSQL.',
     });
-    res.json({ success: true, data: updatedProfile, message: 'Perfil de creador actualizado exitosamente' });
-  } catch (err) {
+  } catch (err: any) {
+    if (err?.code === '23505') {
+      const detail = String(err?.constraint || err?.detail || '').toLowerCase();
+      res.status(409).json({
+        success: false,
+        error: detail.includes('user_id')
+          ? 'Esta cuenta de usuario ya está vinculada a otro perfil de creador'
+          : 'El identificador @handle ya está registrado por otro creador',
+      });
+      return;
+    }
     console.error('[Admin Error] Error updating creator profile:', err);
     res.status(500).json({ success: false, error: 'Error interno al actualizar perfil de creador' });
   }
@@ -984,8 +1461,152 @@ adminRouter.get('/creators/:id/history', async (req: Request, res: Response) => 
     const logs = await repo.getCreatorAuditLogs(req.params.id, 50);
     res.json({ success: true, data: logs, creatorId: req.params.id });
   } catch (err) {
+    if (err instanceof CreatorAuditUnavailableError) {
+      res.status(503).json({
+        success: false,
+        code: err.code,
+        error: err.message,
+      });
+      return;
+    }
     console.error('[Admin Error] Error fetching creator history:', err);
     res.status(500).json({ success: false, error: 'Error al consultar historial del creador' });
+  }
+});
+
+adminRouter.get('/creators/:id/videos', async (req: Request, res: Response) => {
+  try {
+    const repo = getCreatorsRepository();
+    const creator = await repo.findCreatorProfileById(req.params.id);
+    if (!creator) {
+      res.status(404).json({ success: false, error: 'Perfil de creador no encontrado' });
+      return;
+    }
+    const videos = await repo.listSubmissionsByCreatorProfileId(creator.id);
+    const approvedCount = videos.filter((v) => v.status === 'APPROVED').length;
+    res.json({
+      success: true,
+      data: videos,
+      creatorId: creator.id,
+      total: videos.length,
+      approvedCount,
+    });
+  } catch (err) {
+    console.error('[Admin Error] Error listing creator videos:', err);
+    res.status(500).json({ success: false, error: 'Error al consultar los videos asociados al creador' });
+  }
+});
+
+adminRouter.post('/creators/:id/videos/:videoId/link', async (req: Request, res: Response) => {
+  if (!req.user) {
+    res.status(401).json({ success: false, error: 'No autorizado' });
+    return;
+  }
+  try {
+    const repo = getCreatorsRepository();
+    const creator = await repo.findCreatorProfileById(req.params.id);
+    if (!creator) {
+      res.status(404).json({ success: false, error: 'Perfil de creador no encontrado' });
+      return;
+    }
+    const video = await repo.findSubmissionById(req.params.videoId);
+    if (!video) {
+      res.status(404).json({ success: false, error: 'Video no encontrado' });
+      return;
+    }
+    if (video.creatorProfileId === creator.id) {
+      res.status(409).json({ success: false, error: 'Este video ya está vinculado a este creador' });
+      return;
+    }
+    if (video.creatorProfileId) {
+      res.status(409).json({
+        success: false,
+        error: 'Este video ya está vinculado a otro perfil de creador. Desvincúlalo primero antes de reasignarlo.',
+      });
+      return;
+    }
+
+    const auditPayload: ModerationAuditPayload = {
+      adminUserId: req.user.userId,
+      adminName: req.user.name,
+      action: 'UPDATE',
+      previousStatus: video.status,
+      newStatus: video.status,
+      reason: `Vinculación manual al creador @${creator.handle}`,
+      internalNotes: `Video vinculado manualmente desde el directorio de creadores por ${req.user.name}.`,
+      changedFields: ['creatorProfileId'],
+    };
+
+    const updatedVideo = await repo.updateSubmission(
+      video.id,
+      { creatorProfileId: creator.id },
+      undefined,
+      undefined,
+      auditPayload
+    );
+    const updatedCreator = await repo.findCreatorProfileById(creator.id);
+
+    res.json({
+      success: true,
+      data: { video: updatedVideo, creator: updatedCreator },
+      message: `Video vinculado manualmente a @${creator.handle}.`,
+    });
+  } catch (err) {
+    console.error('[Admin Error] Error manually linking video to creator:', err);
+    res.status(500).json({ success: false, error: 'Error interno al vincular el video al creador' });
+  }
+});
+
+adminRouter.delete('/creators/:id/videos/:videoId/link', async (req: Request, res: Response) => {
+  if (!req.user) {
+    res.status(401).json({ success: false, error: 'No autorizado' });
+    return;
+  }
+  try {
+    const repo = getCreatorsRepository();
+    const creator = await repo.findCreatorProfileById(req.params.id);
+    if (!creator) {
+      res.status(404).json({ success: false, error: 'Perfil de creador no encontrado' });
+      return;
+    }
+    const video = await repo.findSubmissionById(req.params.videoId);
+    if (!video) {
+      res.status(404).json({ success: false, error: 'Video no encontrado' });
+      return;
+    }
+    if (video.creatorProfileId !== creator.id) {
+      res.status(400).json({ success: false, error: 'Este video no está vinculado a este creador' });
+      return;
+    }
+
+    const auditPayload: ModerationAuditPayload = {
+      adminUserId: req.user.userId,
+      adminName: req.user.name,
+      action: 'UPDATE',
+      previousStatus: video.status,
+      newStatus: video.status,
+      reason: `Desvinculación manual del creador @${creator.handle}`,
+      internalNotes: `Video desvinculado manualmente desde el directorio de creadores por ${req.user.name}. El video se conserva intacto como externo.`,
+      changedFields: ['creatorProfileId'],
+    };
+
+    const updatedVideo = await repo.updateSubmission(
+      video.id,
+      { creatorProfileId: null },
+      undefined,
+      undefined,
+      auditPayload
+    );
+    const updatedCreator = await repo.findCreatorProfileById(creator.id);
+
+    res.json({
+      success: true,
+      data: { video: updatedVideo, creator: updatedCreator },
+      message: `Video desvinculado de @${creator.handle}. El registro del video se conserva intacto.`,
+    });
+  } catch (err) {
+    console.error('[Admin Error] Error manually unlinking video from creator:', err);
+    res.status(500).json({ success: false, error: 'Error interno al desvincular el video del creador' });
   }
 });
 
@@ -1065,5 +1686,107 @@ adminRouter.delete('/uploads/avatar', async (req: Request, res: Response) => {
   } catch (err) {
     console.error('[Admin Error] Error deleting avatar:', err);
     res.status(500).json({ success: false, error: 'Error al eliminar imagen' });
+  }
+});
+
+adminRouter.post(
+  '/uploads/place-image',
+  express.raw({ type: ['image/jpeg', 'image/png', 'image/webp', 'application/octet-stream'], limit: '6mb' }),
+  express.json({ limit: '8mb' }),
+  async (req: Request, res: Response) => {
+    try {
+      let fileBuffer: Buffer | null = null;
+      let filename = 'place.jpg';
+      let mimeType = 'image/jpeg';
+
+      if (Buffer.isBuffer(req.body) && req.body.length > 0) {
+        fileBuffer = req.body;
+        const rawFilename = req.headers['x-filename'] as string | undefined;
+        if (rawFilename) {
+          try {
+            filename = decodeURIComponent(rawFilename);
+          } catch {
+            filename = rawFilename;
+          }
+        }
+        mimeType = (req.headers['content-type'] as string) || 'image/jpeg';
+      } else if (req.body && typeof req.body.imageBase64 === 'string') {
+        const cleanBase64 = req.body.imageBase64.replace(/^data:image\/[a-zA-Z0-9+.-]+;base64,/, '');
+        fileBuffer = Buffer.from(cleanBase64, 'base64');
+        filename = typeof req.body.filename === 'string' ? req.body.filename : 'place.jpg';
+        mimeType = typeof req.body.mimeType === 'string' ? req.body.mimeType : 'image/jpeg';
+      }
+
+      if (!fileBuffer || fileBuffer.length === 0) {
+        res.status(400).json({ success: false, error: 'No se recibió ningún archivo de imagen para cargar' });
+        return;
+      }
+
+      if (fileBuffer.length > MAX_IMAGE_SIZE_BYTES) {
+        res.status(400).json({
+          success: false,
+          error: `El tamaño del archivo (${(fileBuffer.length / (1024 * 1024)).toFixed(2)} MB) excede el límite máximo permitido de 5 MB`,
+        });
+        return;
+      }
+
+      const result = await uploadPlaceImage(fileBuffer, filename, mimeType);
+      res.status(201).json({
+        success: true,
+        data: result,
+        message: 'Fotografía del lugar turístico cargada exitosamente',
+      });
+    } catch (err) {
+      console.error('[Admin Error] Error uploading place image:', err instanceof Error ? err.message : err);
+      res.status(400).json({
+        success: false,
+        error: err instanceof Error ? err.message : 'Error al procesar la imagen del lugar',
+      });
+    }
+  }
+);
+
+adminRouter.delete('/uploads/place-image', async (req: Request, res: Response) => {
+  const rawUrl = typeof req.body?.url === 'string' ? req.body.url.trim() : '';
+  const rawKey = typeof req.body?.key === 'string' ? req.body.key.trim() : '';
+  const targetRef = rawKey || rawUrl;
+
+  if (!targetRef) {
+    res.status(400).json({ success: false, error: 'URL o clave de almacenamiento requerida para eliminar la imagen' });
+    return;
+  }
+
+  // Strictly enforce places/ prefix (rejects avatars/, /images/places/, traversal, foreign origins, etc.)
+  const resolved = resolvePlaceImageDeletionTarget(targetRef);
+  if (!resolved) {
+    res.status(400).json({
+      success: false,
+      error: 'Solo se permite eliminar objetos pertenecientes al prefijo places/ del almacenamiento autorizado.',
+    });
+    return;
+  }
+
+  try {
+    const placeRepo = getPlaceRepository();
+    if (typeof placeRepo.isImageUrlInUse === 'function') {
+      const checkCandidates = [resolved.key];
+      if (rawUrl) checkCandidates.push(rawUrl);
+      for (const candidate of checkCandidates) {
+        const inUse = await placeRepo.isImageUrlInUse(candidate);
+        if (inUse) {
+          res.status(409).json({
+            success: false,
+            error: 'La imagen sigue asociada a uno o más lugares turísticos y no puede eliminarse.',
+          });
+          return;
+        }
+      }
+    }
+
+    const deleted = await deletePlaceImage(targetRef);
+    res.json({ success: true, deleted, key: resolved.key });
+  } catch (err) {
+    console.error('[Admin Error] Error deleting place image:', err instanceof Error ? err.message : err);
+    res.status(500).json({ success: false, error: 'Error al eliminar imagen del lugar' });
   }
 });

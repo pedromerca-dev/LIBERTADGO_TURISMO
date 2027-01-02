@@ -84,6 +84,7 @@ export function TikTokVideoGallery({
           !normalizedSearch ||
           video.title.toLowerCase().includes(normalizedSearch) ||
           video.creator.toLowerCase().includes(normalizedSearch) ||
+          (video.creatorHandle && video.creatorHandle.toLowerCase().includes(normalizedSearch)) ||
           video.placeName.toLowerCase().includes(normalizedSearch);
 
         return matchesCategory && matchesSearch;

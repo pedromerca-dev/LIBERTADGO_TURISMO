@@ -505,6 +505,79 @@ export class PostgresPlaceRepository implements IPlaceRepository {
     return this.mapRowToPlace(row, images, sources, hours);
   }
 
+  async getPlacesByIds(ids: string[]): Promise<AdminPlaceRecord[]> {
+    const uniqueIds = Array.from(new Set(ids.map((id) => id.trim()).filter(Boolean)));
+    if (uniqueIds.length === 0) return [];
+
+    const dataRes = await this.pool.query('SELECT * FROM places WHERE id = ANY($1::text[])', [uniqueIds]);
+    if (dataRes.rows.length === 0) return [];
+
+    const foundIds = dataRes.rows.map((row) => row.id);
+    const [imgRes, sourceRes, hoursRes] = await Promise.all([
+      this.pool.query(
+        'SELECT * FROM place_images WHERE place_id = ANY($1::text[]) ORDER BY order_index ASC',
+        [foundIds]
+      ),
+      this.pool.query(
+        'SELECT * FROM place_sources WHERE place_id = ANY($1::text[]) ORDER BY created_at ASC',
+        [foundIds]
+      ),
+      this.pool.query(
+        'SELECT * FROM place_opening_hours WHERE place_id = ANY($1::text[]) ORDER BY day_of_week ASC',
+        [foundIds]
+      ),
+    ]);
+
+    const imagesByPlaceId = new Map<string, PlaceImage[]>();
+    const sourcesByPlaceId = new Map<string, PlaceSource[]>();
+    const hoursByPlaceId = new Map<string, PlaceOpeningHours[]>();
+
+    for (const img of imgRes.rows) {
+      const list = imagesByPlaceId.get(img.place_id) || [];
+      list.push({
+        id: img.id,
+        url: img.url,
+        caption: img.caption || undefined,
+        author: img.author || undefined,
+        license: img.license || undefined,
+        isCover: Boolean(img.is_cover),
+      });
+      imagesByPlaceId.set(img.place_id, list);
+    }
+    for (const source of sourceRes.rows) {
+      const list = sourcesByPlaceId.get(source.place_id) || [];
+      list.push({
+        placeId: source.place_id,
+        sourceId: source.source_id,
+        externalId: source.external_id,
+        rawDataRef: source.raw_data_ref || undefined,
+        lastSyncedAt: source.last_synced_at
+          ? new Date(source.last_synced_at).toISOString()
+          : new Date().toISOString(),
+      });
+      sourcesByPlaceId.set(source.place_id, list);
+    }
+    for (const hour of hoursRes.rows) {
+      const list = hoursByPlaceId.get(hour.place_id) || [];
+      list.push({
+        dayOfWeek: hour.day_of_week,
+        openTime: hour.open_time,
+        closeTime: hour.close_time,
+        isClosed: Boolean(hour.is_closed),
+      });
+      hoursByPlaceId.set(hour.place_id, list);
+    }
+
+    return dataRes.rows.map((row) =>
+      this.mapRowToPlace(
+        row,
+        imagesByPlaceId.get(row.id) || [],
+        sourcesByPlaceId.get(row.id) || [],
+        hoursByPlaceId.get(row.id) || []
+      )
+    );
+  }
+
   async getPlaceBySlug(slug: string): Promise<AdminPlaceRecord | null> {
     return this.getPlaceBySlugAsync(slug);
   }
@@ -594,7 +667,11 @@ export class PostgresPlaceRepository implements IPlaceRepository {
           data.status || 'PUBLISHED',
           data.verification?.verificationLevel || 'partner_verified',
           Boolean(data.verification?.isVerified ?? true),
-          data.verification?.verifiedBy || adminName,
+          data.verification?.verifiedBy && data.verification.verifiedBy.startsWith('user_')
+            ? data.verification.verifiedBy
+            : adminUserId.startsWith('user_')
+              ? adminUserId
+              : null,
           data.verification?.verifiedAt || new Date().toISOString(),
           data.verification?.notes || null,
           adminUserId.startsWith('user_') ? adminUserId : null,
@@ -779,20 +856,92 @@ export class PostgresPlaceRepository implements IPlaceRepository {
         ]
       );
 
-      // Replace child collections only when the caller explicitly includes them.
-      // The parent update and child changes remain atomic in this transaction.
+      // Synchronize child collections only when the caller explicitly includes them.
+      // Preserves existing image IDs, metadata (caption/author/license), created_at, and order_index atomically.
+      // Never deletes objects from Cloudflare R2 during place edits.
       if (data.images !== undefined) {
-        await client.query('DELETE FROM place_images WHERE place_id = $1', [id]);
+        const existingImagesRes = await client.query(
+          'SELECT id, url, caption, author, license, is_cover, order_index FROM place_images WHERE place_id = $1',
+          [id]
+        );
+        const existingById = new Map<string, { id: string; url: string; caption: string | null; author: string | null; license: string | null }>();
+        for (const row of existingImagesRes.rows) {
+          existingById.set(row.id, row);
+        }
+
         const images = Array.isArray(data.images) ? data.images : [];
+        const keptIds: string[] = [];
+        const usedIdsInPayload = new Set<string>();
+
         for (let i = 0; i < images.length; i++) {
           const image = images[i];
+          const candidateId = typeof image.id === 'string' ? image.id.trim() : '';
+          const matchingExisting =
+            candidateId && !usedIdsInPayload.has(candidateId) ? existingById.get(candidateId) : undefined;
+
+          if (matchingExisting) {
+            usedIdsInPayload.add(matchingExisting.id);
+            keptIds.push(matchingExisting.id);
+            await client.query(
+              `UPDATE place_images
+               SET url = $1,
+                   caption = $2,
+                   author = $3,
+                   license = $4,
+                   is_cover = $5,
+                   order_index = $6
+               WHERE id = $7 AND place_id = $8`,
+              [
+                image.url,
+                image.caption !== undefined ? (image.caption || null) : matchingExisting.caption,
+                image.author !== undefined ? (image.author || null) : matchingExisting.author,
+                image.license !== undefined ? (image.license || null) : matchingExisting.license,
+                Boolean(image.isCover),
+                i,
+                matchingExisting.id,
+                id,
+              ]
+            );
+          } else {
+            // Ensure primary key uniqueness if an incoming ID already exists on a different place
+            let newId = candidateId && !usedIdsInPayload.has(candidateId)
+              ? candidateId
+              : `img_${id}_${Date.now()}_${i}_${crypto.randomBytes(3).toString('hex')}`;
+            if (candidateId) {
+              const collisionCheck = await client.query(
+                'SELECT place_id FROM place_images WHERE id = $1',
+                [newId]
+              );
+              if (collisionCheck.rows.length > 0) {
+                newId = `img_${id}_${Date.now()}_${i}_${crypto.randomBytes(3).toString('hex')}`;
+              }
+            }
+            usedIdsInPayload.add(newId);
+            keptIds.push(newId);
+            await client.query(
+              `INSERT INTO place_images (
+                id, place_id, url, caption, author, license, is_cover, order_index, created_at
+              ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, NOW())`,
+              [
+                newId,
+                id,
+                image.url,
+                image.caption || null,
+                image.author || null,
+                image.license || null,
+                Boolean(image.isCover),
+                i,
+              ]
+            );
+          }
+        }
+
+        if (keptIds.length === 0) {
+          await client.query('DELETE FROM place_images WHERE place_id = $1', [id]);
+        } else {
           await client.query(
-            `INSERT INTO place_images (
-              id, place_id, url, caption, author, license, is_cover, order_index, created_at
-            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, NOW())`,
-            [image.id || `img_${id}_${i}_${crypto.randomBytes(3).toString('hex')}`, id, image.url,
-              image.caption || null, image.author || null, image.license || null,
-              Boolean(image.isCover), i]
+            'DELETE FROM place_images WHERE place_id = $1 AND NOT (id = ANY($2::text[]))',
+            [id, keptIds]
           );
         }
       }
@@ -1397,7 +1546,7 @@ export class PostgresPlaceRepository implements IPlaceRepository {
         COALESCE(hrs.hours_json, '[]') as hours_json
       FROM places p
       LEFT JOIN LATERAL (
-        SELECT json_agg(to_jsonb(img) ORDER BY img.id) as images_json
+        SELECT json_agg(to_jsonb(img) ORDER BY img.order_index ASC, img.id ASC) as images_json
         FROM place_images img
         WHERE img.place_id = p.id
       ) img ON TRUE
@@ -1462,5 +1611,21 @@ export class PostgresPlaceRepository implements IPlaceRepository {
       .filter((p) => isWithinLaLibertad(p.coordinates));
 
     return { places, total };
+  }
+
+  async isImageUrlInUse(urlOrKey: string): Promise<boolean> {
+    const needle = urlOrKey.trim();
+    if (!needle) return false;
+    const isScopedKey = needle.startsWith('places/');
+    const res = isScopedKey
+      ? await this.pool.query(
+          'SELECT 1 FROM place_images WHERE url = $1 OR RIGHT(url, LENGTH($2)) = $2 LIMIT 1',
+          [needle, `/${needle}`]
+        )
+      : await this.pool.query(
+          'SELECT 1 FROM place_images WHERE url = $1 LIMIT 1',
+          [needle]
+        );
+    return res.rows.length > 0;
   }
 }

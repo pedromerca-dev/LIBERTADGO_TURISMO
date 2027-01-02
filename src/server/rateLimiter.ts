@@ -146,6 +146,16 @@ export const itineraryRateLimiter = createRateLimiter({
 });
 
 /**
+ * oEmbed Video Preview Limiter: 25 requests per minute per user/IP
+ */
+export const oembedRateLimiter = createRateLimiter({
+  windowMs: 60 * 1000,
+  maxRequests: 25,
+  message: 'Límite de solicitudes de previsualización alcanzado. Espera un momento.',
+  keyGenerator: (req) => req.user?.userId || req.ip || 'anon_oembed',
+});
+
+/**
  * Server-side AI Daily Credit Tracker (10 free messages per 24h per user/IP)
  * Never trusts client-supplied remainingCredits.
  */

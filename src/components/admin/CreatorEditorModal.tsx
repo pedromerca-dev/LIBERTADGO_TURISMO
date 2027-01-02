@@ -2,6 +2,8 @@ import React, { useState, useEffect, useRef } from 'react';
 import { X, UserCheck, Check, AlertCircle, Sparkles, Users, Upload, Trash2, Camera, Loader2, Link as LinkIcon } from 'lucide-react';
 import { useAuth } from '../../context/AuthContext.tsx';
 import { CreatorProfile, VideoPlatform } from '../../types/creators.ts';
+import { ConfirmationModal } from './ConfirmationModal.tsx';
+import { useAdminToast, formatAdminErrorMessage } from './AdminToastContext.tsx';
 
 interface CreatorEditorModalProps {
   isOpen: boolean;
@@ -9,9 +11,18 @@ interface CreatorEditorModalProps {
   onCreatorSaved: () => void;
   initialCreator?: CreatorProfile | null;
   users?: { id: string; email: string; name: string }[];
+  linkedCreatorsByUserId?: Record<string, string>;
 }
 
 const DEFAULT_USERS: { id: string; email: string; name: string }[] = [];
+const DEFAULT_LINKED_MAP: Record<string, string> = {};
+
+function isManagedAvatarUrl(url: string): boolean {
+  const trimmed = url.trim();
+  if (!trimmed) return false;
+  if (trimmed.startsWith('/uploads/avatars/')) return true;
+  return /\/avatars\/[a-zA-Z0-9._-]+(?:\?.*)?$/.test(trimmed);
+}
 
 export const CreatorEditorModal: React.FC<CreatorEditorModalProps> = ({
   isOpen,
@@ -19,8 +30,9 @@ export const CreatorEditorModal: React.FC<CreatorEditorModalProps> = ({
   onCreatorSaved,
   initialCreator,
   users = DEFAULT_USERS,
+  linkedCreatorsByUserId = DEFAULT_LINKED_MAP,
 }) => {
-  const { token, user: currentUser } = useAuth();
+  const { token } = useAuth();
   const isEditing = Boolean(initialCreator);
 
   const [handle, setHandle] = useState('');
@@ -44,8 +56,37 @@ export const CreatorEditorModal: React.FC<CreatorEditorModalProps> = ({
   const [isVerified, setIsVerified] = useState(false);
   const [selectedUserId, setSelectedUserId] = useState('');
 
+  const { showSuccess, showError, showWarning } = useAdminToast();
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const [pendingPayload, setPendingPayload] = useState<Record<string, unknown> | null>(null);
+  const [isRemoveAvatarConfirmOpen, setIsRemoveAvatarConfirmOpen] = useState(false);
+  const saveLockRef = useRef(false);
+  const sessionUploadedUrlsRef = useRef<Set<string>>(new Set());
+
+  const cleanupTempUploads = async (urlsToKeep?: string | null) => {
+    const urls = Array.from(sessionUploadedUrlsRef.current).filter((u) => u && u !== urlsToKeep);
+    sessionUploadedUrlsRef.current.clear();
+    if (urls.length === 0) return;
+    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+    if (token) headers['Authorization'] = `Bearer ${token}`;
+    await Promise.allSettled(
+      urls.map((url) =>
+        fetch('/api/admin/uploads/avatar', {
+          method: 'DELETE',
+          credentials: 'include',
+          headers,
+          body: JSON.stringify({ url }),
+        })
+      )
+    );
+  };
+
+  const handleCloseModal = () => {
+    if (isSubmitting || isUploading) return;
+    void cleanupTempUploads(initialCreator?.avatarUrl || null);
+    onClose();
+  };
 
   useEffect(() => {
     if (!isOpen) return;
@@ -81,11 +122,33 @@ export const CreatorEditorModal: React.FC<CreatorEditorModalProps> = ({
       setYoutubeSubscribers('');
       setIsPublic(true);
       setIsVerified(false);
-      setSelectedUserId(users[0]?.id || currentUser?.id || '');
+      setSelectedUserId('');
     }
     setUploadError(null);
     setErrorMessage(null);
-  }, [isOpen, initialCreator, currentUser?.id, users]);
+    setPendingPayload(null);
+    setIsRemoveAvatarConfirmOpen(false);
+    saveLockRef.current = false;
+    sessionUploadedUrlsRef.current.clear();
+  }, [isOpen, initialCreator]);
+
+  useEffect(() => {
+    if (!isOpen) return;
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (
+        event.key === 'Escape' &&
+        !isSubmitting &&
+        !isUploading &&
+        !pendingPayload &&
+        !isRemoveAvatarConfirmOpen
+      ) {
+        void cleanupTempUploads(initialCreator?.avatarUrl || null);
+        onClose();
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [isOpen, isSubmitting, isUploading, pendingPayload, isRemoveAvatarConfirmOpen, onClose, initialCreator?.avatarUrl, token]);
 
   const handleFileSelect = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -142,6 +205,7 @@ export const CreatorEditorModal: React.FC<CreatorEditorModalProps> = ({
         throw new Error('El servidor no retornó una URL válida');
       }
 
+      sessionUploadedUrlsRef.current.add(uploadedUrl);
       setAvatarUrl(uploadedUrl);
       setPreviewUrl(uploadedUrl);
       setUploadError(null);
@@ -157,14 +221,20 @@ export const CreatorEditorModal: React.FC<CreatorEditorModalProps> = ({
   };
 
   const handleRemoveAvatar = () => {
+    setIsRemoveAvatarConfirmOpen(true);
+  };
+
+  const confirmRemoveAvatar = () => {
     setAvatarUrl('');
     setPreviewUrl(null);
     setUploadError(null);
     if (fileInputRef.current) fileInputRef.current.value = '';
+    setIsRemoveAvatarConfirmOpen(false);
   };
 
-  const handleSubmit = async (e: React.FormEvent) => {
+  const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
+    if (isSubmitting || isUploading) return;
     setErrorMessage(null);
 
     const cleanHandle = handle.trim().toLowerCase().replace(/^@/, '');
@@ -206,52 +276,96 @@ export const CreatorEditorModal: React.FC<CreatorEditorModalProps> = ({
       parsedYoutube = parseInt(youtubeSubscribers.trim(), 10);
     }
 
+    const audienceChanged =
+      !isEditing ||
+      !initialCreator ||
+      (initialCreator.tiktokFollowers ?? null) !== parsedTiktok ||
+      (initialCreator.instagramFollowers ?? null) !== parsedInstagram ||
+      (initialCreator.youtubeSubscribers ?? null) !== parsedYoutube;
+
+    const hasAnyAudience =
+      parsedTiktok !== null || parsedInstagram !== null || parsedYoutube !== null;
+
+    const computedAudienceUpdatedAt = audienceChanged
+      ? hasAnyAudience
+        ? new Date().toISOString()
+        : null
+      : initialCreator?.audienceUpdatedAt ?? null;
+
+    const payload: Record<string, unknown> = {
+      handle: cleanHandle,
+      displayName: displayName.trim(),
+      bio: bio.trim() || null,
+      avatarUrl: avatarUrl.trim() || null,
+      primaryPlatform,
+      tiktokUrl: tiktokUrl.trim() || null,
+      instagramUrl: instagramUrl.trim() || null,
+      youtubeUrl: youtubeUrl.trim() || null,
+      tiktokFollowers: parsedTiktok,
+      instagramFollowers: parsedInstagram,
+      youtubeSubscribers: parsedYoutube,
+      audienceUpdatedAt: computedAudienceUpdatedAt,
+      isPublic,
+      isVerified,
+      userId: selectedUserId.trim() || null,
+    };
+
+    setPendingPayload(payload);
+  };
+
+  const executeConfirmedSave = async () => {
+    if (!pendingPayload || isSubmitting || saveLockRef.current) return;
+    saveLockRef.current = true;
     setIsSubmitting(true);
+    setErrorMessage(null);
 
     try {
-      const payload = {
-        userId: selectedUserId || currentUser?.id,
-        handle: cleanHandle,
-        displayName: displayName.trim(),
-        bio: bio.trim() || null,
-        avatarUrl: avatarUrl.trim() || null,
-        primaryPlatform,
-        tiktokUrl: tiktokUrl.trim() || null,
-        instagramUrl: instagramUrl.trim() || null,
-        youtubeUrl: youtubeUrl.trim() || null,
-        tiktokFollowers: parsedTiktok,
-        instagramFollowers: parsedInstagram,
-        youtubeSubscribers: parsedYoutube,
-        audienceUpdatedAt:
-          parsedTiktok !== null || parsedInstagram !== null || parsedYoutube !== null
-            ? new Date().toISOString()
-            : null,
-        isPublic,
-        isVerified,
-      };
+      const endpoint =
+        isEditing && initialCreator
+          ? `/api/admin/creators/${initialCreator.id}`
+          : '/api/admin/creators';
+      const method = isEditing && initialCreator ? 'PUT' : 'POST';
 
       const headers: Record<string, string> = {
         'Content-Type': 'application/json',
       };
       if (token) headers['Authorization'] = `Bearer ${token}`;
-      const res = await fetch('/api/admin/creators', {
-        method: 'POST',
+      const res = await fetch(endpoint, {
+        method,
         credentials: 'include',
         headers,
-        body: JSON.stringify(payload),
+        body: JSON.stringify(pendingPayload),
       });
 
-      const json = await res.json();
-      if (!res.ok || !json.success) {
-        throw new Error(json.error || 'Error al guardar perfil de creador');
+      const json = await res.json().catch(() => null);
+      if (!res.ok || !json?.success) {
+        throw new Error(json?.error || 'Error al guardar perfil de creador');
       }
 
+      const savedAvatar = (pendingPayload.avatarUrl as string | null) || null;
+      await cleanupTempUploads(savedAvatar);
+
+      setPendingPayload(null);
+      if (json?.auditPersisted === false && json?.auditWarning) {
+        showWarning(json.auditWarning, 'Perfil guardado sin auditoría persistente');
+      } else {
+        showSuccess(
+          json?.message ||
+            (isEditing
+              ? `Perfil de @${handle.trim().replace(/^@/, '')} actualizado correctamente.`
+              : `Perfil de @${handle.trim().replace(/^@/, '')} registrado correctamente.`)
+        );
+      }
       onCreatorSaved();
       onClose();
     } catch (err) {
-      setErrorMessage(err instanceof Error ? err.message : 'Error al registrar creador');
+      const message = formatAdminErrorMessage(err, 'No se pudo guardar el perfil de creador.');
+      setPendingPayload(null);
+      setErrorMessage(message);
+      showError(message, isEditing ? 'No se pudo actualizar el creador' : 'No se pudo registrar el creador');
     } finally {
       setIsSubmitting(false);
+      saveLockRef.current = false;
     }
   };
 
@@ -276,8 +390,10 @@ export const CreatorEditorModal: React.FC<CreatorEditorModalProps> = ({
             </div>
           </div>
           <button
-            onClick={onClose}
-            className="text-slate-400 hover:text-white p-1 rounded-lg hover:bg-slate-800 transition-colors"
+            type="button"
+            onClick={handleCloseModal}
+            disabled={isSubmitting || isUploading}
+            className="text-slate-400 hover:text-white p-1 rounded-lg hover:bg-slate-800 transition-colors cursor-pointer"
           >
             <X className="w-4 h-4" />
           </button>
@@ -296,26 +412,44 @@ export const CreatorEditorModal: React.FC<CreatorEditorModalProps> = ({
 
         {/* Form Body */}
         <form onSubmit={handleSubmit} className="p-6 overflow-y-auto space-y-4 flex-1">
-          {/* User Association (Optional) */}
-          {users.length > 0 && (
-            <div className="space-y-1.5">
-              <label className="block text-xs font-semibold text-slate-800">
-                Asociar a Usuario del Sistema (Opcional)
-              </label>
-              <select
-                value={selectedUserId}
-                onChange={(e) => setSelectedUserId(e.target.value)}
-                className="w-full text-xs p-2 bg-white border border-slate-300 rounded-lg focus:outline-none focus:border-[#E85B49]"
-              >
-                <option value="">Cuenta de Administrador Actual</option>
-                {users.map((u) => (
-                  <option key={u.id} value={u.id}>
-                    {u.name} ({u.email})
-                  </option>
-                ))}
-              </select>
+          {isEditing && initialCreator && (
+            <div className="px-3 py-2 bg-slate-50 border border-slate-200 rounded-lg flex items-center justify-between text-[11px] text-slate-600">
+              <span>Videos aprobados vinculados (solo lectura)</span>
+              <span className="font-mono font-bold text-slate-900">
+                {initialCreator.totalApprovedVideos}
+              </span>
             </div>
           )}
+
+          {/* User Association (Manual Link / Unlink) */}
+          <div className="space-y-1.5">
+            <label className="block text-xs font-semibold text-slate-800">
+              Cuenta de Usuario Vinculada (Manual / Opcional)
+            </label>
+            <select
+              value={selectedUserId}
+              onChange={(e) => setSelectedUserId(e.target.value)}
+              className="w-full text-xs p-2 bg-white border border-slate-300 rounded-lg focus:outline-none focus:border-[#E85B49]"
+            >
+              <option value="">Sin cuenta vinculada (Perfil independiente)</option>
+              {selectedUserId && !users.some((u) => u.id === selectedUserId) && (
+                <option value={selectedUserId}>Usuario actual ({selectedUserId})</option>
+              )}
+              {users.map((u) => {
+                const linkedHandle = linkedCreatorsByUserId[u.id];
+                const isUsedByOther =
+                  Boolean(linkedHandle) && linkedHandle !== initialCreator?.handle;
+                return (
+                  <option key={u.id} value={u.id} disabled={isUsedByOther}>
+                    {u.name} ({u.email}){isUsedByOther ? ` — ya vinculado a @${linkedHandle}` : ''}
+                  </option>
+                );
+              })}
+            </select>
+            <p className="text-[11px] text-slate-500">
+              Selecciona una cuenta para vincularla manualmente o elige «Sin cuenta vinculada» para desvincular.
+            </p>
+          </div>
 
           {/* Handle & Display Name */}
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
@@ -564,7 +698,13 @@ export const CreatorEditorModal: React.FC<CreatorEditorModalProps> = ({
               </label>
             </div>
             <p className="text-[11px] text-slate-500 leading-relaxed">
-              Datos declarados por el creador o administrador. Ingrese valores enteros positivos o deje vacío si no se conoce.
+              Datos declarados por el creador o administrador. Ingrese valores enteros mayores o iguales a 0, o deje vacío si no se conoce.
+              {initialCreator?.audienceUpdatedAt && (
+                <span className="block mt-1 text-slate-600 font-medium">
+                  Última actualización de audiencia:{' '}
+                  {new Date(initialCreator.audienceUpdatedAt).toLocaleString('es-PE')}
+                </span>
+              )}
             </p>
 
             <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
@@ -657,15 +797,15 @@ export const CreatorEditorModal: React.FC<CreatorEditorModalProps> = ({
           <div className="pt-4 border-t border-slate-200 flex items-center justify-end gap-2.5">
             <button
               type="button"
-              onClick={onClose}
-              disabled={isSubmitting}
+              onClick={handleCloseModal}
+              disabled={isSubmitting || isUploading}
               className="px-4 py-2 text-xs font-semibold text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 cursor-pointer"
             >
               Cancelar
             </button>
             <button
               type="submit"
-              disabled={isSubmitting}
+              disabled={isSubmitting || isUploading}
               className="px-5 py-2 text-xs font-bold text-white bg-[#E85B49] hover:bg-[#d64f3e] disabled:opacity-50 rounded-lg shadow-sm flex items-center gap-1.5 cursor-pointer"
             >
               {isSubmitting ? (
@@ -680,6 +820,44 @@ export const CreatorEditorModal: React.FC<CreatorEditorModalProps> = ({
           </div>
         </form>
       </div>
+
+      <ConfirmationModal
+        isOpen={Boolean(pendingPayload)}
+        title={isEditing ? 'Confirmar actualización de creador' : 'Confirmar registro de creador'}
+        description={
+          isEditing
+            ? 'Se actualizarán los datos del perfil de creador en el directorio administrativo.'
+            : 'Se registrará un nuevo perfil de creador en el directorio.'
+        }
+        operationType={isEditing ? 'update' : 'create'}
+        recordName={`${displayName.trim()} (@${handle.trim().replace(/^@/, '')})`}
+        confirmText={isEditing ? 'Sí, guardar cambios' : 'Sí, registrar creador'}
+        cancelText="Seguir editando"
+        variant="normal"
+        isLoading={isSubmitting}
+        onConfirm={executeConfirmedSave}
+        onCancel={() => {
+          if (!isSubmitting) setPendingPayload(null);
+        }}
+      />
+
+      <ConfirmationModal
+        isOpen={isRemoveAvatarConfirmOpen}
+        title="Quitar fotografía de perfil"
+        description="Se quitará la fotografía actual del formulario de este creador. El cambio se aplicará al guardar el perfil."
+        operationType="delete"
+        recordName={displayName.trim() || `@${handle.trim().replace(/^@/, '')}` || 'Creador'}
+        warningNote={
+          isManagedAvatarUrl(avatarUrl)
+            ? 'Al guardar el perfil, la imagen gestionada en almacenamiento (avatars/) se eliminará de forma segura si ningún otro creador la utiliza.'
+            : 'Esta URL es externa y no pertenece al almacenamiento gestionado de RiyMo; solo se desvinculará del perfil.'
+        }
+        confirmText="Sí, quitar imagen"
+        cancelText="Conservar"
+        variant="danger"
+        onConfirm={confirmRemoveAvatar}
+        onCancel={() => setIsRemoveAvatarConfirmOpen(false)}
+      />
     </div>
   );
 };

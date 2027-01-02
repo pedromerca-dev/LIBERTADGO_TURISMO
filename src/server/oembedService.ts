@@ -8,6 +8,16 @@ import { parseAndValidateVideoUrl, ParsedVideoUrl } from '../utils/videoUrlParse
 
 export type PreviewState = 'idle' | 'loading' | 'ready' | 'unavailable' | 'provider_error' | 'invalid_format';
 
+export interface VideoPreviewMetadataStatus {
+  oembedAvailable: boolean;
+  fromCache: boolean;
+  hasThumbnail: boolean;
+  hasTitle: boolean;
+  hasAuthorName: boolean;
+  hasAuthorHandle: boolean;
+  warning?: string;
+}
+
 export interface VideoPreviewData {
   platform: 'tiktok' | 'youtube' | 'instagram';
   videoId: string;
@@ -15,11 +25,13 @@ export interface VideoPreviewData {
   embedUrl: string;
   title?: string;
   authorName?: string;
+  authorHandle?: string;
   authorUrl?: string;
   thumbnailUrl?: string;
   providerName?: string;
   width?: number;
   height?: number;
+  metadata?: VideoPreviewMetadataStatus;
 }
 
 export interface VideoPreviewResult {
@@ -59,6 +71,36 @@ function setCache(key: string, result: VideoPreviewResult): void {
     result,
     expiresAt: Date.now() + CACHE_TTL_MS,
   });
+}
+
+export function clearOembedCacheForTesting(): void {
+  previewCache.clear();
+}
+
+function cleanOptionalText(value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined;
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : undefined;
+}
+
+function sanitizeExternalImageUrl(raw: unknown): string | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > 1500) return undefined;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== 'https:') return undefined;
+    if (isPrivateOrIpHost(parsed.hostname)) return undefined;
+    return parsed.toString();
+  } catch {
+    return undefined;
+  }
+}
+
+function extractHandleFromUrl(rawUrl: unknown): string | undefined {
+  if (typeof rawUrl !== 'string') return undefined;
+  const match = rawUrl.match(/\/@([a-zA-Z0-9_.-]+)/);
+  return match?.[1] ? match[1].replace(/^@+/, '').trim() : undefined;
 }
 
 /**
@@ -198,6 +240,18 @@ export async function getVideoPreview(rawUrl: string): Promise<VideoPreviewResul
   const cacheKey = canonicalUrl;
   const cached = getCached(cacheKey);
   if (cached) {
+    if (cached.data?.metadata) {
+      return {
+        ...cached,
+        data: {
+          ...cached.data,
+          metadata: {
+            ...cached.data.metadata,
+            fromCache: true,
+          },
+        },
+      };
+    }
     return cached;
   }
 
@@ -235,8 +289,11 @@ export async function getVideoPreview(rawUrl: string): Promise<VideoPreviewResul
     }
   }
 
-  // Cache successful or definitive results (do not cache transient provider errors for long)
-  if (result.state !== 'provider_error') {
+  // Cache successful or definitive results (do not cache transient provider errors or degraded fallbacks)
+  const shouldCache =
+    result.state === 'unavailable' ||
+    (result.state === 'ready' && result.data?.metadata?.oembedAvailable !== false);
+  if (shouldCache) {
     setCache(cacheKey, result);
   }
 
@@ -257,6 +314,10 @@ async function resolveYouTubePreview(
   try {
     const oembedUrl = `https://www.youtube.com/oembed?url=https://www.youtube.com/watch?v=${videoId}&format=json`;
     const data = await fetchSafeJson(oembedUrl, 4000);
+    const title = cleanOptionalText(data?.title);
+    const authorName = cleanOptionalText(data?.author_name);
+    const resolvedHandle = extractHandleFromUrl(data?.author_url) || authorHandle?.replace(/^@+/, '').trim() || undefined;
+    const thumbnailUrl = sanitizeExternalImageUrl(data?.thumbnail_url) || defaultThumbnail;
 
     return {
       success: true,
@@ -266,13 +327,22 @@ async function resolveYouTubePreview(
         videoId,
         canonicalUrl,
         embedUrl,
-        title: data?.title || 'Video de YouTube',
-        authorName: data?.author_name || authorHandle || 'Canal de YouTube',
-        authorUrl: data?.author_url || (authorHandle ? `https://www.youtube.com/@${authorHandle}` : undefined),
-        thumbnailUrl: data?.thumbnail_url || defaultThumbnail,
+        title: title || 'Video de YouTube',
+        authorName: authorName || resolvedHandle || 'Canal de YouTube',
+        authorHandle: resolvedHandle,
+        authorUrl: cleanOptionalText(data?.author_url) || (resolvedHandle ? `https://www.youtube.com/@${resolvedHandle}` : undefined),
+        thumbnailUrl,
         providerName: 'YouTube',
         width: typeof data?.width === 'number' ? data.width : 480,
         height: typeof data?.height === 'number' ? data.height : 270,
+        metadata: {
+          oembedAvailable: true,
+          fromCache: false,
+          hasThumbnail: Boolean(thumbnailUrl),
+          hasTitle: Boolean(title),
+          hasAuthorName: Boolean(authorName),
+          hasAuthorHandle: Boolean(resolvedHandle),
+        },
       },
     };
   } catch (err: any) {
@@ -285,6 +355,8 @@ async function resolveYouTubePreview(
       };
     }
 
+    const cleanHandle = authorHandle?.replace(/^@+/, '').trim() || undefined;
+
     // On network glitch/timeout, fallback to clean standard YouTube embed and thumbnail
     return {
       success: true,
@@ -295,11 +367,21 @@ async function resolveYouTubePreview(
         canonicalUrl,
         embedUrl,
         title: 'Video de YouTube',
-        authorName: authorHandle ? `@${authorHandle}` : 'YouTube',
+        authorName: cleanHandle ? `@${cleanHandle}` : 'YouTube',
+        authorHandle: cleanHandle,
         thumbnailUrl: defaultThumbnail,
         providerName: 'YouTube',
         width: 480,
         height: 270,
+        metadata: {
+          oembedAvailable: false,
+          fromCache: false,
+          hasThumbnail: true,
+          hasTitle: false,
+          hasAuthorName: false,
+          hasAuthorHandle: Boolean(cleanHandle),
+          warning: 'YouTube no respondió temporalmente; se preparó el reproductor y la miniatura estándar.',
+        },
       },
     };
   }
@@ -313,59 +395,104 @@ async function resolveTikTokPreview(
   canonicalUrl: string,
   authorHandle?: string
 ): Promise<VideoPreviewResult> {
-  // Official TikTok Embed Player URL
-  const embedUrl = `https://www.tiktok.com/player/v1/${videoId}?music_info=1&description=1&autoplay=0`;
+  const cleanParamHandle = authorHandle?.replace(/^@+/, '').trim() || undefined;
+  const numericFallbackId = /^\d{15,25}$/.test(videoId) ? videoId : null;
+  const buildEmbedUrl = (id: string) =>
+    `https://www.tiktok.com/player/v1/${id}?music_info=1&description=1&autoplay=0`;
 
   try {
     const oembedEndpoint = `https://www.tiktok.com/oembed?url=${encodeURIComponent(canonicalUrl)}`;
     const data = await fetchSafeJson(oembedEndpoint, 4500);
 
-    const safeTitle = data?.title || 'Video turístico en TikTok';
-    const safeAuthor = data?.author_name || (authorHandle ? `@${authorHandle}` : 'Creador de TikTok');
-    const safeThumbnail = data?.thumbnail_url || undefined;
+    const resolvedIdRaw = cleanOptionalText(data?.embed_product_id);
+    const resolvedVideoId =
+      resolvedIdRaw && /^\d{15,25}$/.test(resolvedIdRaw) ? resolvedIdRaw : videoId;
+
+    const safeTitle = cleanOptionalText(data?.title);
+    const safeAuthorName = cleanOptionalText(data?.author_name);
+    const safeAuthorHandle =
+      cleanOptionalText(data?.author_unique_id)?.replace(/^@+/, '') ||
+      extractHandleFromUrl(data?.author_url) ||
+      cleanParamHandle;
+    const safeAuthorUrl =
+      cleanOptionalText(data?.author_url) ||
+      (safeAuthorHandle ? `https://www.tiktok.com/@${safeAuthorHandle}` : undefined);
+    const safeThumbnail = sanitizeExternalImageUrl(data?.thumbnail_url);
+
+    const missingParts: string[] = [];
+    if (!safeThumbnail) missingParts.push('miniatura');
+    if (!safeTitle) missingParts.push('descripción');
+    if (!safeAuthorName && !safeAuthorHandle) missingParts.push('autor');
 
     return {
       success: true,
       state: 'ready',
       data: {
         platform: 'tiktok',
-        videoId: data?.embed_product_id || videoId,
+        videoId: resolvedVideoId,
         canonicalUrl,
-        embedUrl,
+        embedUrl: buildEmbedUrl(resolvedVideoId),
         title: safeTitle,
-        authorName: safeAuthor,
-        authorUrl: data?.author_url || (authorHandle ? `https://www.tiktok.com/@${authorHandle}` : undefined),
+        authorName: safeAuthorName,
+        authorHandle: safeAuthorHandle,
+        authorUrl: safeAuthorUrl,
         thumbnailUrl: safeThumbnail,
         providerName: 'TikTok',
-        width: 325,
-        height: 578,
+        width: typeof data?.width === 'number' ? data.width : 325,
+        height: typeof data?.height === 'number' ? data.height : 578,
+        metadata: {
+          oembedAvailable: true,
+          fromCache: false,
+          hasThumbnail: Boolean(safeThumbnail),
+          hasTitle: Boolean(safeTitle),
+          hasAuthorName: Boolean(safeAuthorName),
+          hasAuthorHandle: Boolean(safeAuthorHandle),
+          warning:
+            missingParts.length > 0
+              ? `TikTok oEmbed no devolvió: ${missingParts.join(', ')}.`
+              : undefined,
+        },
       },
     };
   } catch (err: any) {
-    // If TikTok returns 404/not found or deleted
-    if (err?.status === 404) {
+    // Definitive unavailable / private / expired / removed responses
+    if (err?.status === 404 || err?.status === 401 || err?.status === 403 || err?.status === 400) {
       return {
         success: false,
         state: 'unavailable',
-        message: 'No se pudo generar la vista previa. El enlace original puede registrarse igualmente.',
+        message:
+          'TikTok no devolvió datos para este enlace (puede ser privado, haber sido eliminado o haber expirado). Puedes conservar el enlace original o completar los campos manualmente.',
       };
     }
 
-    // If we have a genuine numeric videoId, we can still render the official player safely
-    if (/^\d{15,25}$/.test(videoId)) {
+    // If we have a genuine numeric videoId, allow official player WITHOUT fabricating metadata
+    if (numericFallbackId) {
       return {
         success: true,
         state: 'ready',
         data: {
           platform: 'tiktok',
-          videoId,
+          videoId: numericFallbackId,
           canonicalUrl,
-          embedUrl,
-          title: 'Video de TikTok',
-          authorName: authorHandle ? `@${authorHandle}` : 'TikTok',
+          embedUrl: buildEmbedUrl(numericFallbackId),
+          title: undefined,
+          authorName: undefined,
+          authorHandle: cleanParamHandle,
+          authorUrl: cleanParamHandle ? `https://www.tiktok.com/@${cleanParamHandle}` : undefined,
+          thumbnailUrl: undefined,
           providerName: 'TikTok',
           width: 325,
           height: 578,
+          metadata: {
+            oembedAvailable: false,
+            fromCache: false,
+            hasThumbnail: false,
+            hasTitle: false,
+            hasAuthorName: false,
+            hasAuthorHandle: Boolean(cleanParamHandle),
+            warning:
+              'TikTok no respondió a la consulta oEmbed. Se preparó el reproductor oficial, pero debes completar o verificar manualmente los metadatos.',
+          },
         },
       };
     }
@@ -373,7 +500,7 @@ async function resolveTikTokPreview(
     return {
       success: false,
       state: 'provider_error',
-      message: 'Error temporal del proveedor. Puedes registrar el video con su enlace original.',
+      message: 'Error temporal del proveedor TikTok. Puedes registrar el video con su enlace original y completar los metadatos manualmente.',
     };
   }
 }

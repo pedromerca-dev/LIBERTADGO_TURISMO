@@ -12,13 +12,16 @@ import {
 } from 'lucide-react';
 import { DuplicatePair } from '../../types/adminCatalog.ts';
 import { useAuth } from '../../context/AuthContext.tsx';
+import { ConfirmationModal } from './ConfirmationModal.tsx';
+import { useAdminToast, formatAdminErrorMessage } from './AdminToastContext.tsx';
 
 export const DuplicatesView: React.FC = () => {
   const { token } = useAuth();
+  const { showSuccess, showError } = useAdminToast();
   const [duplicates, setDuplicates] = useState<DuplicatePair[]>([]);
   const [isLoading, setIsLoading] = useState(true);
   const [mergingId, setMergingId] = useState<string | null>(null);
-  const [successMessage, setSuccessMessage] = useState<string | null>(null);
+  const [pendingMergePair, setPendingMergePair] = useState<DuplicatePair | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
 
   const fetchDuplicates = async () => {
@@ -46,10 +49,11 @@ export const DuplicatesView: React.FC = () => {
     fetchDuplicates();
   }, [token]);
 
-  const handleMerge = async (pair: DuplicatePair) => {
+  const executeConfirmedMerge = async () => {
+    if (!pendingMergePair || mergingId) return;
+    const pair = pendingMergePair;
     setMergingId(pair.id);
     setErrorMessage(null);
-    setSuccessMessage(null);
 
     try {
       const headers: Record<string, string> = {
@@ -66,19 +70,20 @@ export const DuplicatesView: React.FC = () => {
         }),
       });
 
-      const json = await res.json();
-      if (!res.ok || !json.success) {
-        throw new Error(json.error || 'Error al fusionar lugares');
+      const json = await res.json().catch(() => null);
+      if (!res.ok || !json?.success) {
+        throw new Error(json?.error || 'Error al fusionar lugares');
       }
 
-      setSuccessMessage(
+      setDuplicates((prev) => prev.filter((p) => p.id !== pair.id));
+      setPendingMergePair(null);
+      showSuccess(
         `Fusión completada: "${pair.duplicatePlace.name}" fue integrado y archivado hacia "${pair.primaryPlace.name}".`
       );
-
-      // Remove from view
-      setDuplicates((prev) => prev.filter((p) => p.id !== pair.id));
     } catch (err) {
-      setErrorMessage(err instanceof Error ? err.message : 'Error durante la fusión');
+      const message = formatAdminErrorMessage(err, 'No se pudo completar la fusión de lugares.');
+      setPendingMergePair(null);
+      showError(message, 'No se pudo completar la fusión');
     } finally {
       setMergingId(null);
     }
@@ -113,13 +118,6 @@ export const DuplicatesView: React.FC = () => {
           <span>Volver a escanear</span>
         </button>
       </div>
-
-      {successMessage && (
-        <div className="p-3 bg-emerald-50 border border-emerald-200 text-emerald-800 rounded-lg text-xs flex items-center gap-2">
-          <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
-          <span>{successMessage}</span>
-        </div>
-      )}
 
       {errorMessage && (
         <div className="p-3 bg-red-50 border border-red-200 text-red-800 rounded-lg text-xs flex items-center gap-2">
@@ -167,8 +165,8 @@ export const DuplicatesView: React.FC = () => {
                   </div>
 
                   <button
-                    onClick={() => handleMerge(pair)}
-                    disabled={isMerging}
+                    onClick={() => setPendingMergePair(pair)}
+                    disabled={Boolean(mergingId)}
                     className="px-4 py-1.5 bg-[#E85B49] hover:bg-[#d64f3e] disabled:opacity-50 text-white rounded-lg text-xs font-bold flex items-center gap-1.5 transition-colors cursor-pointer"
                   >
                     <GitMerge className="w-3.5 h-3.5" />
@@ -234,6 +232,31 @@ export const DuplicatesView: React.FC = () => {
           })}
         </div>
       )}
+
+      <ConfirmationModal
+        isOpen={Boolean(pendingMergePair)}
+        title="Confirmar fusión de lugares duplicados"
+        description={
+          pendingMergePair
+            ? `Se conservará "${pendingMergePair.primaryPlace.name}" como registro principal y se integrarán los datos de "${pendingMergePair.duplicatePlace.name}", que quedará archivado.`
+            : ''
+        }
+        operationType="merge"
+        recordName={
+          pendingMergePair
+            ? `${pendingMergePair.duplicatePlace.name} → ${pendingMergePair.primaryPlace.name}`
+            : undefined
+        }
+        warningNote="Esta operación modifica ambos registros y archiva el candidato duplicado. Verifica que ambos correspondan realmente al mismo lugar."
+        confirmText="Sí, fusionar lugares"
+        cancelText="Cancelar"
+        variant="warning"
+        isLoading={Boolean(pendingMergePair && mergingId === pendingMergePair.id)}
+        onConfirm={executeConfirmedMerge}
+        onCancel={() => {
+          if (!mergingId) setPendingMergePair(null);
+        }}
+      />
     </div>
   );
 };

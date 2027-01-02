@@ -12,6 +12,11 @@ import {
   Trash2,
   AlertCircle,
   ExternalLink,
+  Upload,
+  Loader2,
+  ArrowLeft,
+  ArrowRight,
+  CheckCircle2,
 } from 'lucide-react';
 import * as maplibregl from 'maplibre-gl';
 import 'maplibre-gl/dist/maplibre-gl.css';
@@ -28,10 +33,12 @@ import {
   PlaceValidationIssue,
   formatPlaceValidationIssues,
   getPlaceFieldLabel,
-  isValidHttpUrl,
+  isValidPlaceImageUrl,
   validateAndBuildPlacePayload,
 } from '../../utils/placeValidation.ts';
 import { useAuth } from '../../context/AuthContext.tsx';
+import { ConfirmationModal } from './ConfirmationModal.tsx';
+import { useAdminToast, formatAdminErrorMessage } from './AdminToastContext.tsx';
 
 interface PlaceEditorModalProps {
   isOpen: boolean;
@@ -86,11 +93,20 @@ export const PlaceEditorModal: React.FC<PlaceEditorModalProps> = ({
   const [tagsInput, setTagsInput] = useState('');
   const [images, setImages] = useState<PlaceImage[]>([]);
   const [newImageUrl, setNewImageUrl] = useState('');
+  const [isUploadingImages, setIsUploadingImages] = useState(false);
+  const [uploadError, setUploadError] = useState<string | null>(null);
+  const [uploadSuccess, setUploadSuccess] = useState<string | null>(null);
+  const [brokenImageIds, setBrokenImageIds] = useState<Record<string, boolean>>({});
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
   const [changeSummary, setChangeSummary] = useState('');
 
+  const { showError } = useAdminToast();
   const [error, setError] = useState<string | null>(null);
   const [fieldErrors, setFieldErrors] = useState<PlaceValidationIssue[]>([]);
   const [isSaving, setIsSaving] = useState(false);
+  const [pendingPayload, setPendingPayload] = useState<Record<string, unknown> | null>(null);
+  const [pendingRemoveImage, setPendingRemoveImage] = useState<PlaceImage | null>(null);
+  const saveLockRef = useRef(false);
 
   // Map state
   const mapContainerRef = useRef<HTMLDivElement | null>(null);
@@ -162,7 +178,32 @@ export const PlaceEditorModal: React.FC<PlaceEditorModalProps> = ({
     setActiveTab('general');
     setError(null);
     setFieldErrors([]);
+    setUploadError(null);
+    setUploadSuccess(null);
+    setBrokenImageIds({});
+    setNewImageUrl('');
+    setPendingPayload(null);
+    setPendingRemoveImage(null);
+    saveLockRef.current = false;
   }, [initialPlace, isOpen]);
+
+  // Close editor safely on Escape when no confirmation modal or pending upload/save is active
+  useEffect(() => {
+    if (!isOpen) return;
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (
+        event.key === 'Escape' &&
+        !isSaving &&
+        !isUploadingImages &&
+        !pendingPayload &&
+        !pendingRemoveImage
+      ) {
+        onClose();
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [isOpen, isSaving, isUploadingImages, pendingPayload, pendingRemoveImage, onClose]);
 
   // Helper to destroy MapLibre instance and observers cleanly
   const destroyMapInstance = () => {
@@ -332,19 +373,123 @@ export const PlaceEditorModal: React.FC<PlaceEditorModalProps> = ({
     }
   };
 
+  const getImageOriginLabel = (url: string): { label: string; className: string } => {
+    const trimmed = (url || '').trim();
+    if (trimmed.startsWith('/images/places/') || trimmed.startsWith('/uploads/places/')) {
+      return { label: 'Local', className: 'bg-slate-800/85 text-white' };
+    }
+    if (trimmed.includes('.r2.dev/places/') || trimmed.includes('.r2.cloudflarestorage.com/places/')) {
+      return { label: 'R2', className: 'bg-sky-700/90 text-white' };
+    }
+    return { label: 'Externa', className: 'bg-emerald-700/85 text-white' };
+  };
+
+  const handleUploadFiles = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const selectedFiles = e.target.files ? Array.from(e.target.files) : [];
+    if (selectedFiles.length === 0) return;
+
+    setUploadError(null);
+    setUploadSuccess(null);
+    setError(null);
+
+    const validMimes = ['image/jpeg', 'image/jpg', 'image/png', 'image/webp'];
+    const validExtRe = /\.(jpe?g|png|webp)$/i;
+    const MAX_BYTES = 5 * 1024 * 1024;
+
+    setIsUploadingImages(true);
+    const uploadedItems: PlaceImage[] = [];
+    const failures: string[] = [];
+
+    try {
+      for (const file of selectedFiles) {
+        const isMimeValid = validMimes.includes((file.type || '').toLowerCase());
+        const isExtValid = validExtRe.test(file.name);
+        if (!isMimeValid && !isExtValid) {
+          failures.push(`${file.name}: formato no permitido (solo JPG, PNG o WebP).`);
+          continue;
+        }
+        if (file.size === 0) {
+          failures.push(`${file.name}: el archivo está vacío.`);
+          continue;
+        }
+        if (file.size > MAX_BYTES) {
+          failures.push(
+            `${file.name}: excede el límite máximo de 5 MB (${(file.size / (1024 * 1024)).toFixed(2)} MB).`
+          );
+          continue;
+        }
+
+        try {
+          const headers: Record<string, string> = {
+            'Content-Type': file.type || 'image/jpeg',
+            'X-Filename': encodeURIComponent(file.name),
+          };
+          if (token) headers['Authorization'] = `Bearer ${token}`;
+
+          const res = await fetch('/api/admin/uploads/place-image', {
+            method: 'POST',
+            credentials: 'include',
+            headers,
+            body: file,
+          });
+          const json = await res.json().catch(() => null);
+          if (!res.ok || !json?.success || !json?.data?.url) {
+            throw new Error(json?.error || 'Error al subir la fotografía al almacenamiento.');
+          }
+
+          uploadedItems.push({
+            id: `img_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`,
+            url: json.data.url,
+            caption: name.trim() || file.name.replace(/\.[^.]+$/, ''),
+            isCover: false,
+          });
+        } catch (err) {
+          failures.push(
+            `${file.name}: ${err instanceof Error ? err.message : 'Error al subir la imagen.'}`
+          );
+        }
+      }
+
+      if (uploadedItems.length > 0) {
+        setFieldErrors((prev) => prev.filter((item) => item.field !== 'images'));
+        setImages((prev) => {
+          const hasExistingCover = prev.some((img) => img.isCover);
+          const nextUploaded = uploadedItems.map((item, idx) => ({
+            ...item,
+            isCover: !hasExistingCover && prev.length === 0 && idx === 0,
+          }));
+          return [...prev, ...nextUploaded];
+        });
+        setUploadSuccess(
+          uploadedItems.length === 1
+            ? '1 fotografía subida correctamente. Recuerda guardar los cambios del lugar.'
+            : `${uploadedItems.length} fotografías subidas correctamente. Recuerda guardar los cambios del lugar.`
+        );
+      }
+
+      if (failures.length > 0) {
+        setUploadError(failures.join(' '));
+      }
+    } finally {
+      setIsUploadingImages(false);
+      if (fileInputRef.current) fileInputRef.current.value = '';
+    }
+  };
+
   const handleAddImage = () => {
     const trimmedUrl = newImageUrl.trim();
     if (!trimmedUrl) return;
-    if (!isValidHttpUrl(trimmedUrl)) {
+    if (!isValidPlaceImageUrl(trimmedUrl)) {
       const issue: PlaceValidationIssue = {
         field: 'images',
-        message: 'La URL de la imagen debe iniciar con http:// o https://.',
+        message: 'La imagen debe ser una URL http(s) válida o una ruta local segura (/images/places/... o /uploads/places/...).',
       };
       setFieldErrors([issue]);
       setError(formatPlaceValidationIssues([issue]));
       return;
     }
     setError(null);
+    setUploadError(null);
     setFieldErrors((prev) => prev.filter((item) => item.field !== 'images'));
     setImages((prev) => [
       ...prev,
@@ -359,13 +504,28 @@ export const PlaceEditorModal: React.FC<PlaceEditorModalProps> = ({
   };
 
   const handleRemoveImage = (imgId: string) => {
+    const target = images.find((img) => img.id === imgId) || null;
+    if (!target) return;
+    setPendingRemoveImage(target);
+  };
+
+  const confirmRemoveImage = () => {
+    if (!pendingRemoveImage) return;
+    const imgId = pendingRemoveImage.id;
     setImages((prev) => {
       const remaining = prev.filter((img) => img.id !== imgId);
       if (remaining.length > 0 && !remaining.some((img) => img.isCover)) {
-        remaining[0].isCover = true;
+        return remaining.map((img, idx) => (idx === 0 ? { ...img, isCover: true } : img));
       }
       return remaining;
     });
+    setBrokenImageIds((prev) => {
+      if (!(imgId in prev)) return prev;
+      const next = { ...prev };
+      delete next[imgId];
+      return next;
+    });
+    setPendingRemoveImage(null);
   };
 
   const handleSetCover = (imgId: string) => {
@@ -377,8 +537,27 @@ export const PlaceEditorModal: React.FC<PlaceEditorModalProps> = ({
     );
   };
 
-  const handleSubmit = async (e: React.FormEvent) => {
+  const handleMoveImage = (index: number, delta: -1 | 1) => {
+    setImages((prev) => {
+      const targetIndex = index + delta;
+      if (targetIndex < 0 || targetIndex >= prev.length) return prev;
+      const next = [...prev];
+      const temp = next[index];
+      next[index] = next[targetIndex];
+      next[targetIndex] = temp;
+      return next;
+    });
+  };
+
+  const handleUpdateImageCaption = (imgId: string, caption: string) => {
+    setImages((prev) =>
+      prev.map((img) => (img.id === imgId ? { ...img, caption } : img))
+    );
+  };
+
+  const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
+    if (isSaving || isUploadingImages) return;
     setError(null);
     setFieldErrors([]);
 
@@ -417,7 +596,14 @@ export const PlaceEditorModal: React.FC<PlaceEditorModalProps> = ({
       return;
     }
 
+    setPendingPayload(validation.payload);
+  };
+
+  const executeConfirmedSave = async () => {
+    if (!pendingPayload || isSaving || saveLockRef.current) return;
+    saveLockRef.current = true;
     setIsSaving(true);
+    setError(null);
 
     try {
       const url = initialPlace ? `/api/admin/places/${initialPlace.id}` : '/api/admin/places';
@@ -432,7 +618,7 @@ export const PlaceEditorModal: React.FC<PlaceEditorModalProps> = ({
         method,
         credentials: 'include',
         headers,
-        body: JSON.stringify(validation.payload),
+        body: JSON.stringify(pendingPayload),
       });
 
       const json = await res.json().catch(() => null);
@@ -455,6 +641,7 @@ export const PlaceEditorModal: React.FC<PlaceEditorModalProps> = ({
         throw new Error(json?.error || 'Error al guardar el lugar');
       }
 
+      setPendingPayload(null);
       onPlaceSaved(
         json.data,
         json.message ||
@@ -464,9 +651,13 @@ export const PlaceEditorModal: React.FC<PlaceEditorModalProps> = ({
       );
       onClose();
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Error al guardar cambios');
+      const message = formatAdminErrorMessage(err, 'No se pudo guardar el lugar. Intenta nuevamente.');
+      setPendingPayload(null);
+      setError(message);
+      showError(message, initialPlace ? 'No se pudo actualizar el lugar' : 'No se pudo crear el lugar');
     } finally {
       setIsSaving(false);
+      saveLockRef.current = false;
     }
   };
 
@@ -858,69 +1049,195 @@ export const PlaceEditorModal: React.FC<PlaceEditorModalProps> = ({
           {/* TAB 4: MEDIA & IMAGES */}
           {activeTab === 'media' && (
             <div className="space-y-4">
-              <div className="flex gap-2">
-                <input
-                  type="url"
-                  value={newImageUrl}
-                  onChange={(e) => setNewImageUrl(e.target.value)}
-                  placeholder="https://images.unsplash.com/... o enlace de fotografía"
-                  className="flex-1 text-xs p-2.5 bg-slate-50 border border-slate-300 rounded-lg focus:outline-none focus:border-[#E85B49]"
-                />
-                <button
-                  type="button"
-                  onClick={handleAddImage}
-                  className="px-4 py-2 bg-slate-800 hover:bg-slate-700 text-white rounded-lg text-xs font-semibold flex items-center gap-1.5 cursor-pointer"
-                >
-                  <Plus className="w-4 h-4" />
-                  <span>Agregar Foto</span>
-                </button>
-              </div>
+              {/* Upload from device (Cloudflare R2) */}
+              <div className="p-4 rounded-xl border border-dashed border-slate-300 bg-slate-50 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                <div className="space-y-0.5">
+                  <p className="text-xs font-semibold text-slate-800">
+                    Subir fotografías desde tu dispositivo
+                  </p>
+                  <p className="text-[11px] text-slate-500">
+                    Formatos JPG, PNG o WebP (máximo 5 MB por archivo). Se almacenan en Cloudflare R2 y se asocian al guardar el lugar.
+                  </p>
+                </div>
 
-              <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 gap-3">
-                {images.map((img) => (
-                  <div
-                    key={img.id}
-                    className={`relative rounded-lg border overflow-hidden group bg-slate-100 ${
-                      img.isCover ? 'ring-2 ring-[#E85B49] border-transparent' : 'border-slate-200'
-                    }`}
+                <div className="shrink-0">
+                  <input
+                    ref={fileInputRef}
+                    type="file"
+                    accept="image/jpeg,image/png,image/webp"
+                    multiple
+                    onChange={handleUploadFiles}
+                    className="hidden"
+                  />
+                  <button
+                    type="button"
+                    disabled={isUploadingImages}
+                    onClick={() => fileInputRef.current?.click()}
+                    className="px-4 py-2 bg-[#E85B49] hover:bg-[#d64f3e] disabled:opacity-60 text-white rounded-lg text-xs font-semibold flex items-center gap-2 cursor-pointer"
                   >
-                    <img
-                      src={img.url}
-                      alt={img.caption || 'Foto'}
-                      className="w-full h-32 object-cover"
-                      onError={(e) => {
-                        (e.target as HTMLImageElement).src =
-                          'https://images.unsplash.com/photo-1544025162-d76694265947?auto=format&fit=crop&w=400&q=80';
-                      }}
-                    />
-
-                    {img.isCover && (
-                      <span className="absolute top-2 left-2 bg-[#E85B49] text-white text-[10px] font-bold px-2 py-0.5 rounded shadow-sm">
-                        Portada
-                      </span>
+                    {isUploadingImages ? (
+                      <>
+                        <Loader2 className="w-4 h-4 animate-spin" />
+                        <span>Subiendo...</span>
+                      </>
+                    ) : (
+                      <>
+                        <Upload className="w-4 h-4" />
+                        <span>Seleccionar Fotos</span>
+                      </>
                     )}
-
-                    <div className="p-2 bg-white flex items-center justify-between text-xs">
-                      {!img.isCover && (
-                        <button
-                          type="button"
-                          onClick={() => handleSetCover(img.id)}
-                          className="text-[11px] text-slate-600 hover:text-[#E85B49] cursor-pointer"
-                        >
-                          Hacer portada
-                        </button>
-                      )}
-                      <button
-                        type="button"
-                        onClick={() => handleRemoveImage(img.id)}
-                        className="text-red-500 hover:text-red-700 p-1 ml-auto cursor-pointer"
-                      >
-                        <Trash2 className="w-3.5 h-3.5" />
-                      </button>
-                    </div>
-                  </div>
-                ))}
+                  </button>
+                </div>
               </div>
+
+              {uploadError && (
+                <div className="p-2.5 bg-red-50 border border-red-200 text-red-700 rounded-lg text-xs flex items-start gap-2">
+                  <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+                  <span>{uploadError}</span>
+                </div>
+              )}
+
+              {uploadSuccess && (
+                <div className="p-2.5 bg-emerald-50 border border-emerald-200 text-emerald-800 rounded-lg text-xs flex items-start gap-2">
+                  <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5" />
+                  <span>{uploadSuccess}</span>
+                </div>
+              )}
+
+              {/* Add external URL manually */}
+              <div className="space-y-1.5">
+                <label className="block text-[11px] font-semibold text-slate-600">
+                  O agregar enlace externo (HTTPS) o ruta local válida
+                </label>
+                <div className="flex gap-2">
+                  <input
+                    type="text"
+                    value={newImageUrl}
+                    onChange={(e) => setNewImageUrl(e.target.value)}
+                    placeholder="https://images.unsplash.com/... o /images/places/..."
+                    className="flex-1 text-xs p-2.5 bg-slate-50 border border-slate-300 rounded-lg focus:outline-none focus:border-[#E85B49]"
+                  />
+                  <button
+                    type="button"
+                    onClick={handleAddImage}
+                    className="px-4 py-2 bg-slate-800 hover:bg-slate-700 text-white rounded-lg text-xs font-semibold flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <Plus className="w-4 h-4" />
+                    <span>Agregar URL</span>
+                  </button>
+                </div>
+              </div>
+
+              {images.length === 0 ? (
+                <div className="p-6 text-center text-xs text-slate-400 border border-slate-200 rounded-xl bg-slate-50">
+                  Este lugar no tiene fotografías registradas todavía.
+                </div>
+              ) : (
+                <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 gap-3">
+                  {images.map((img, idx) => {
+                    const origin = getImageOriginLabel(img.url);
+                    const isBroken = Boolean(brokenImageIds[img.id]);
+
+                    return (
+                      <div
+                        key={img.id || `${img.url}_${idx}`}
+                        className={`relative rounded-lg border overflow-hidden group bg-white flex flex-col ${
+                          img.isCover ? 'ring-2 ring-[#E85B49] border-transparent' : 'border-slate-200'
+                        }`}
+                      >
+                        <div className="relative h-32 bg-slate-100">
+                          {isBroken ? (
+                            <div className="w-full h-full flex flex-col items-center justify-center text-slate-400 text-[11px] px-2 text-center">
+                              <ImageIcon className="w-5 h-5 mb-1" />
+                              <span>No se pudo previsualizar</span>
+                            </div>
+                          ) : (
+                            <img
+                              src={img.url}
+                              alt={img.caption || `Foto #${idx + 1}`}
+                              className="w-full h-32 object-cover"
+                              onError={() => {
+                                setBrokenImageIds((prev) => ({ ...prev, [img.id]: true }));
+                              }}
+                            />
+                          )}
+
+                          <div className="absolute top-2 left-2 flex items-center gap-1">
+                            {img.isCover && (
+                              <span className="bg-[#E85B49] text-white text-[10px] font-bold px-2 py-0.5 rounded shadow-sm">
+                                Portada
+                              </span>
+                            )}
+                            <span className={`${origin.className} text-[10px] font-semibold px-1.5 py-0.5 rounded shadow-sm`}>
+                              {origin.label}
+                            </span>
+                          </div>
+
+                          <span className="absolute top-2 right-2 bg-black/60 text-white text-[10px] font-mono px-1.5 py-0.5 rounded">
+                            #{idx + 1}
+                          </span>
+                        </div>
+
+                        <div className="p-2 bg-white space-y-2 border-t border-slate-100">
+                          <input
+                            type="text"
+                            value={img.caption || ''}
+                            onChange={(e) => handleUpdateImageCaption(img.id, e.target.value)}
+                            placeholder="Pie de foto (opcional)"
+                            className="w-full text-[11px] px-2 py-1 bg-slate-50 border border-slate-200 rounded focus:outline-none focus:border-[#E85B49]"
+                          />
+
+                          <div className="flex items-center justify-between gap-1 text-xs">
+                            <div className="flex items-center gap-1">
+                              <button
+                                type="button"
+                                disabled={idx === 0}
+                                onClick={() => handleMoveImage(idx, -1)}
+                                title="Mover antes"
+                                className="p-1 text-slate-500 hover:text-slate-900 disabled:opacity-30 rounded hover:bg-slate-100 cursor-pointer"
+                              >
+                                <ArrowLeft className="w-3.5 h-3.5" />
+                              </button>
+                              <button
+                                type="button"
+                                disabled={idx === images.length - 1}
+                                onClick={() => handleMoveImage(idx, 1)}
+                                title="Mover después"
+                                className="p-1 text-slate-500 hover:text-slate-900 disabled:opacity-30 rounded hover:bg-slate-100 cursor-pointer"
+                              >
+                                <ArrowRight className="w-3.5 h-3.5" />
+                              </button>
+                            </div>
+
+                            {!img.isCover ? (
+                              <button
+                                type="button"
+                                onClick={() => handleSetCover(img.id)}
+                                className="text-[11px] font-medium text-slate-600 hover:text-[#E85B49] cursor-pointer"
+                              >
+                                Hacer portada
+                              </button>
+                            ) : (
+                              <span className="text-[10px] font-semibold text-[#E85B49]">
+                                Principal
+                              </span>
+                            )}
+
+                            <button
+                              type="button"
+                              onClick={() => handleRemoveImage(img.id)}
+                              title="Quitar de la lista (no elimina archivos R2 compartidos)"
+                              className="text-red-500 hover:text-red-700 p-1 rounded hover:bg-red-50 cursor-pointer"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
+                          </div>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
             </div>
           )}
 
@@ -1014,15 +1331,62 @@ export const PlaceEditorModal: React.FC<PlaceEditorModalProps> = ({
 
             <button
               type="submit"
-              disabled={isSaving}
+              disabled={isSaving || isUploadingImages}
               className="px-5 py-2.5 bg-[#E85B49] hover:bg-[#d64f3e] disabled:opacity-60 text-white rounded-lg text-xs font-bold flex items-center gap-2 shadow-sm transition-colors cursor-pointer"
             >
               <Save className="w-4 h-4" />
-              <span>{isSaving ? 'Guardando en catálogo...' : 'Guardar y Publicar'}</span>
+              <span>
+                {isSaving
+                  ? 'Guardando en catálogo...'
+                  : initialPlace
+                  ? 'Guardar Cambios'
+                  : 'Crear y Guardar Lugar'}
+              </span>
             </button>
           </div>
         </form>
       </div>
+
+      {/* Confirmación de creación / actualización de lugar */}
+      <ConfirmationModal
+        isOpen={Boolean(pendingPayload)}
+        title={initialPlace ? 'Confirmar actualización del lugar' : 'Confirmar creación del lugar'}
+        description={
+          initialPlace
+            ? `Se actualizará la información del lugar en el catálogo con estado "${status}".`
+            : `Se registrará un nuevo lugar en el catálogo con estado "${status}".`
+        }
+        operationType={initialPlace ? 'update' : status === 'PUBLISHED' ? 'publish' : 'create'}
+        recordName={name.trim() || initialPlace?.name}
+        warningNote={
+          status === 'ARCHIVED'
+            ? 'Este lugar quedará archivado y dejará de mostrarse en las consultas públicas activas.'
+            : undefined
+        }
+        confirmText={initialPlace ? 'Sí, guardar cambios' : 'Sí, crear lugar'}
+        cancelText="Seguir editando"
+        variant={status === 'ARCHIVED' ? 'warning' : 'normal'}
+        isLoading={isSaving}
+        onConfirm={executeConfirmedSave}
+        onCancel={() => {
+          if (!isSaving) setPendingPayload(null);
+        }}
+      />
+
+      {/* Confirmación para quitar una imagen de la galería del formulario */}
+      <ConfirmationModal
+        isOpen={Boolean(pendingRemoveImage)}
+        title="Quitar imagen de la galería"
+        description="Esta imagen se quitará del listado de fotografías de este lugar. El cambio solo se aplicará en el catálogo cuando guardes el lugar."
+        operationType="delete"
+        recordName={pendingRemoveImage?.caption || pendingRemoveImage?.url}
+        warningNote="Por seguridad, el archivo almacenado en Cloudflare R2 o en /images/places/ no se elimina automáticamente."
+        confirmText="Sí, quitar imagen"
+        cancelText="Conservar"
+        variant="danger"
+        onConfirm={confirmRemoveImage}
+        onCancel={() => setPendingRemoveImage(null)}
+      />
     </div>
   );
 };

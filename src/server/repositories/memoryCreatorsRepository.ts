@@ -8,6 +8,11 @@ import {
   IAuthRepository,
   ICreatorsRepository,
   VideoFilterOptions,
+  AdminModerationQueueFilters,
+  AdminModerationQueueResult,
+  AdminCreatorFilters,
+  AdminCreatorsQueryResult,
+  AdminCreatorSortBy,
   AdminMetrics,
 } from './interfaces.ts';
 import {
@@ -24,8 +29,13 @@ import {
   VideoExternalMetrics,
 } from '../../types/creators.ts';
 import { Place } from '../../types/catalog.ts';
-import { CreatorAuditEntry } from '../../types/adminCatalog.ts';
-import { INITIAL_PLACES } from '../../data/initialPlaces.ts';
+import { AdminPlaceRecord, CreatorAuditEntry } from '../../types/adminCatalog.ts';
+import { getPlacesByIdsMap } from './placeRepository.ts';
+
+function toCatalogPlace(place: AdminPlaceRecord): Place {
+  const { createdBy: _createdBy, updatedBy: _updatedBy, ...rest } = place;
+  return rest;
+}
 
 export class MemoryCreatorsRepository implements IAuthRepository, ICreatorsRepository {
   private users: Map<string, User> = new Map();
@@ -35,6 +45,20 @@ export class MemoryCreatorsRepository implements IAuthRepository, ICreatorsRepos
   private moderationLogs: VideoModerationLog[] = [];
   private creatorAuditLogs: CreatorAuditEntry[] = [];
   private savedVideos: Map<string, SavedVideo> = new Map(); // key: `${userId}_${videoId}`
+
+  private syncCreatorApprovedVideoCount(creatorProfileId: string | null | undefined): void {
+    if (!creatorProfileId) return;
+    const profile = this.creatorProfiles.get(creatorProfileId);
+    if (!profile) return;
+    let count = 0;
+    for (const sub of this.videoSubmissions.values()) {
+      if (sub.creatorProfileId === creatorProfileId && sub.status === 'APPROVED') {
+        count += 1;
+      }
+    }
+    profile.totalApprovedVideos = count;
+    profile.updatedAt = new Date().toISOString();
+  }
 
   // --- IAuthRepository ---
 
@@ -187,6 +211,10 @@ export class MemoryCreatorsRepository implements IAuthRepository, ICreatorsRepos
       });
     }
 
+    if (submission.creatorProfileId) {
+      this.syncCreatorApprovedVideoCount(submission.creatorProfileId);
+    }
+
     return { ...submission };
   }
 
@@ -307,6 +335,18 @@ export class MemoryCreatorsRepository implements IAuthRepository, ICreatorsRepos
       });
     }
 
+    const statusChanged = data.status !== undefined && data.status !== sub.status;
+    const creatorChanged =
+      data.creatorProfileId !== undefined && data.creatorProfileId !== sub.creatorProfileId;
+    if (statusChanged || creatorChanged) {
+      const affectedCreatorIds = new Set<string>();
+      if (sub.creatorProfileId) affectedCreatorIds.add(sub.creatorProfileId);
+      if (updated.creatorProfileId) affectedCreatorIds.add(updated.creatorProfileId);
+      for (const cpId of affectedCreatorIds) {
+        this.syncCreatorApprovedVideoCount(cpId);
+      }
+    }
+
     return { ...updated };
   }
 
@@ -346,9 +386,13 @@ export class MemoryCreatorsRepository implements IAuthRepository, ICreatorsRepos
         previousStatus: audit.previousStatus ?? prevStatus,
         newStatus: audit.newStatus ?? status,
         reason: audit.reason || null,
-        internalNotes: audit.internalNotes || notes || null,
+        internalNotes: audit.internalNotes || null,
         changedFields: audit.changedFields || null,
       });
+    }
+
+    if (sub.creatorProfileId && prevStatus !== status) {
+      this.syncCreatorApprovedVideoCount(sub.creatorProfileId);
     }
 
     return { ...updated };
@@ -473,7 +517,117 @@ export class MemoryCreatorsRepository implements IAuthRepository, ICreatorsRepos
         (a, b) =>
           new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime()
       );
-    return list.map((v) => ({ ...v }));
+    return list.map((v) => {
+      const creatorProfile = v.creatorProfileId
+        ? this.creatorProfiles.get(v.creatorProfileId) || null
+        : null;
+      return {
+        ...v,
+        creatorDisplayName: creatorProfile?.displayName || null,
+        creatorHandle: creatorProfile?.handle || null,
+        creatorAvatarUrl: creatorProfile?.avatarUrl || null,
+        externalCreatorHandle:
+          v.externalCreatorHandle || (v.externalMetrics as any)?.creatorHandle || null,
+        externalCreatorDisplayName:
+          v.externalCreatorDisplayName || (v.externalMetrics as any)?.creatorDisplayName || null,
+        externalCreatorAvatarUrl:
+          v.externalCreatorAvatarUrl || (v.externalMetrics as any)?.creatorAvatarUrl || null,
+      };
+    });
+  }
+
+  async queryModerationQueue(
+    filters: AdminModerationQueueFilters = {}
+  ): Promise<AdminModerationQueueResult> {
+    const validStatuses: ModerationStatus[] = ['PENDING', 'APPROVED', 'OBSERVED', 'REJECTED', 'HIDDEN'];
+    const allItems = Array.from(this.videoSubmissions.values());
+
+    const countsByStatus: Record<ModerationStatus | 'ALL', number> = {
+      ALL: allItems.length,
+      PENDING: 0,
+      APPROVED: 0,
+      OBSERVED: 0,
+      REJECTED: 0,
+      HIDDEN: 0,
+    };
+    for (const item of allItems) {
+      countsByStatus[item.status] += 1;
+    }
+
+    const enriched = allItems.map((v) => {
+      const creatorProfile = v.creatorProfileId
+        ? this.creatorProfiles.get(v.creatorProfileId) || null
+        : null;
+      return {
+        ...v,
+        creatorDisplayName: creatorProfile?.displayName || null,
+        creatorHandle: creatorProfile?.handle || null,
+        creatorAvatarUrl: creatorProfile?.avatarUrl || null,
+        externalCreatorHandle:
+          v.externalCreatorHandle || (v.externalMetrics as any)?.creatorHandle || null,
+        externalCreatorDisplayName:
+          v.externalCreatorDisplayName || (v.externalMetrics as any)?.creatorDisplayName || null,
+        externalCreatorAvatarUrl:
+          v.externalCreatorAvatarUrl || (v.externalMetrics as any)?.creatorAvatarUrl || null,
+      };
+    });
+
+    const filtered = enriched.filter((v) => {
+      if (filters.status && filters.status !== 'ALL' && validStatuses.includes(filters.status)) {
+        if (v.status !== filters.status) return false;
+      }
+      if (filters.platform && filters.platform !== 'ALL') {
+        if (v.platform.toLowerCase() !== filters.platform.trim().toLowerCase()) return false;
+      }
+      if (filters.localityId && filters.localityId !== 'ALL') {
+        if ((v.localityId || '').toLowerCase() !== filters.localityId.trim().toLowerCase()) return false;
+      }
+      if (filters.category && filters.category !== 'ALL') {
+        if ((v.category || '').toLowerCase() !== filters.category.trim().toLowerCase()) return false;
+      }
+      if (filters.hasCreator === 'linked' && !v.creatorProfileId) return false;
+      if (filters.hasCreator === 'external' && v.creatorProfileId) return false;
+      if (filters.hasThumbnail === 'with' && (!v.thumbnailUrl || !v.thumbnailUrl.trim())) return false;
+      if (filters.hasThumbnail === 'without' && v.thumbnailUrl && v.thumbnailUrl.trim()) return false;
+      if (filters.q && filters.q.trim().length > 0) {
+        const q = filters.q.trim().toLowerCase();
+        const qNoAt = q.replace(/^@+/, '');
+        if (qNoAt.length > 0) {
+          const match =
+            v.title.toLowerCase().includes(q) ||
+            (v.description || '').toLowerCase().includes(q) ||
+            v.id.toLowerCase().includes(q) ||
+            v.externalVideoId.toLowerCase().includes(q) ||
+            (v.creatorHandle || '').toLowerCase().includes(qNoAt) ||
+            (v.creatorDisplayName || '').toLowerCase().includes(q) ||
+            (v.externalCreatorHandle || '').toLowerCase().includes(qNoAt) ||
+            (v.externalCreatorDisplayName || '').toLowerCase().includes(q);
+          if (!match) return false;
+        }
+      }
+      return true;
+    });
+
+    filtered.sort((a, b) => {
+      const diff = new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime();
+      if (diff !== 0) return diff;
+      return b.id.localeCompare(a.id);
+    });
+
+    const page = Math.max(1, Math.floor(Number(filters.page) || 1));
+    const limit = Math.min(50, Math.max(1, Math.floor(Number(filters.limit) || 12)));
+    const total = filtered.length;
+    const totalPages = Math.max(1, Math.ceil(total / limit));
+    const offset = (page - 1) * limit;
+
+    return {
+      videos: filtered.slice(offset, offset + limit),
+      total,
+      page,
+      limit,
+      totalPages,
+      countsByStatus,
+    };
   }
 
   async addModerationLog(log: {
@@ -613,15 +767,32 @@ export class MemoryCreatorsRepository implements IAuthRepository, ICreatorsRepos
       .sort((a, b) => (b.isPrimary ? 1 : 0) - (a.isPrimary ? 1 : 0))
       .map((vp) => vp.placeId);
 
+    const placesMap = await getPlacesByIdsMap(pIds);
     return pIds
-      .map((id) => INITIAL_PLACES.find((p) => p.id === id))
+      .map((id) => {
+        const place = placesMap.get(id);
+        return place ? toCatalogPlace(place) : undefined;
+      })
       .filter((p): p is Place => p !== undefined);
   }
 
   async getPlacesForVideos(videoIds: string[]): Promise<Record<string, Place[]>> {
     const map: Record<string, Place[]> = {};
+    if (!videoIds || videoIds.length === 0) return map;
     for (const id of videoIds) {
-      map[id] = await this.getPlacesForVideo(id);
+      map[id] = [];
+    }
+    const videoIdSet = new Set(videoIds);
+    const matchingLinks = Array.from(this.videoPlaces.values())
+      .filter((vp) => videoIdSet.has(vp.videoId))
+      .sort((a, b) => (b.isPrimary ? 1 : 0) - (a.isPrimary ? 1 : 0));
+
+    const placesMap = await getPlacesByIdsMap(matchingLinks.map((vp) => vp.placeId));
+    for (const vp of matchingLinks) {
+      const place = placesMap.get(vp.placeId);
+      if (place && map[vp.videoId]) {
+        map[vp.videoId].push(toCatalogPlace(place));
+      }
     }
     return map;
   }
@@ -824,6 +995,43 @@ export class MemoryCreatorsRepository implements IAuthRepository, ICreatorsRepos
 
     const now = new Date().toISOString();
 
+    const validateAudience = (val: number | null | undefined, label: string): void => {
+      if (val === undefined || val === null) return;
+      if (typeof val !== 'number' || !Number.isInteger(val) || val < 0) {
+        throw new Error(`${label} debe ser un número entero mayor o igual a 0`);
+      }
+    };
+    validateAudience(data.tiktokFollowers, 'Seguidores de TikTok');
+    validateAudience(data.instagramFollowers, 'Seguidores de Instagram');
+    validateAudience(data.youtubeSubscribers, 'Suscriptores de YouTube');
+
+    const nextTiktok =
+      data.tiktokFollowers !== undefined
+        ? data.tiktokFollowers
+        : existing?.tiktokFollowers ?? null;
+    const nextInstagram =
+      data.instagramFollowers !== undefined
+        ? data.instagramFollowers
+        : existing?.instagramFollowers ?? null;
+    const nextYoutube =
+      data.youtubeSubscribers !== undefined
+        ? data.youtubeSubscribers
+        : existing?.youtubeSubscribers ?? null;
+
+    const audienceChanged =
+      (existing?.tiktokFollowers ?? null) !== nextTiktok ||
+      (existing?.instagramFollowers ?? null) !== nextInstagram ||
+      (existing?.youtubeSubscribers ?? null) !== nextYoutube;
+
+    const nextAudienceUpdatedAt =
+      data.audienceUpdatedAt !== undefined
+        ? data.audienceUpdatedAt
+        : audienceChanged
+          ? nextTiktok !== null || nextInstagram !== null || nextYoutube !== null
+            ? now
+            : null
+          : existing?.audienceUpdatedAt ?? null;
+
     const profile: CreatorProfile = {
       id: existing?.id ??
         `cp_${Date.now()}_${Math.random().toString(36).substring(2, 8)}`,
@@ -836,10 +1044,10 @@ export class MemoryCreatorsRepository implements IAuthRepository, ICreatorsRepos
       tiktokUrl: data.tiktokUrl ?? null,
       instagramUrl: data.instagramUrl ?? null,
       youtubeUrl: data.youtubeUrl ?? null,
-      tiktokFollowers: data.tiktokFollowers ?? null,
-      instagramFollowers: data.instagramFollowers ?? null,
-      youtubeSubscribers: data.youtubeSubscribers ?? null,
-      audienceUpdatedAt: data.audienceUpdatedAt ?? null,
+      tiktokFollowers: nextTiktok,
+      instagramFollowers: nextInstagram,
+      youtubeSubscribers: nextYoutube,
+      audienceUpdatedAt: nextAudienceUpdatedAt,
       isPublic: data.isPublic,
       isVerified: data.isVerified ?? existing?.isVerified ?? false,
       totalApprovedVideos: existing?.totalApprovedVideos ?? 0,
@@ -862,6 +1070,99 @@ export class MemoryCreatorsRepository implements IAuthRepository, ICreatorsRepos
   async listAllCreators(): Promise<CreatorProfile[]> {
     return Array.from(this.creatorProfiles.values())
       .sort((a, b) => b.totalApprovedVideos - a.totalApprovedVideos);
+  }
+
+  async queryAdminCreators(filters: AdminCreatorFilters = {}): Promise<AdminCreatorsQueryResult> {
+    const all = Array.from(this.creatorProfiles.values());
+    const page = Math.max(1, Math.floor(Number(filters.page) || 1));
+    const limit = Math.min(100, Math.max(1, Math.floor(Number(filters.limit) || 12)));
+
+    const summary = {
+      total: all.length,
+      publicCount: all.filter((c) => c.isPublic).length,
+      hiddenCount: all.filter((c) => !c.isPublic).length,
+      verifiedCount: all.filter((c) => c.isVerified).length,
+      linkedUserCount: all.filter((c) => Boolean(c.userId)).length,
+      withApprovedVideosCount: all.filter((c) => c.totalApprovedVideos > 0).length,
+      withoutAvatarCount: all.filter((c) => !c.avatarUrl || !c.avatarUrl.trim()).length,
+    };
+
+    let filtered = all;
+
+    const rawQ = filters.q?.trim().toLowerCase() || '';
+    const handleTerm = rawQ.replace(/^@+/, '');
+    if (rawQ && handleTerm) {
+      filtered = filtered.filter(
+        (c) =>
+          c.handle.toLowerCase().includes(handleTerm) ||
+          c.displayName.toLowerCase().includes(rawQ) ||
+          (c.bio ? c.bio.toLowerCase().includes(rawQ) : false)
+      );
+    }
+
+    if (filters.platform && filters.platform !== 'ALL') {
+      filtered = filtered.filter((c) => c.primaryPlatform === filters.platform);
+    }
+
+    if (typeof filters.isVerified === 'boolean') {
+      filtered = filtered.filter((c) => c.isVerified === filters.isVerified);
+    }
+
+    if (typeof filters.isPublic === 'boolean') {
+      filtered = filtered.filter((c) => c.isPublic === filters.isPublic);
+    }
+
+    if (filters.hasAvatar === 'with') {
+      filtered = filtered.filter((c) => Boolean(c.avatarUrl && c.avatarUrl.trim()));
+    } else if (filters.hasAvatar === 'without') {
+      filtered = filtered.filter((c) => !c.avatarUrl || !c.avatarUrl.trim());
+    }
+
+    if (filters.hasUserLink === 'linked') {
+      filtered = filtered.filter((c) => Boolean(c.userId));
+    } else if (filters.hasUserLink === 'independent') {
+      filtered = filtered.filter((c) => !c.userId);
+    }
+
+    if (filters.hasApprovedVideos === 'with') {
+      filtered = filtered.filter((c) => c.totalApprovedVideos > 0);
+    } else if (filters.hasApprovedVideos === 'without') {
+      filtered = filtered.filter((c) => c.totalApprovedVideos === 0);
+    }
+
+    const sortBy: AdminCreatorSortBy = filters.sortBy || 'totalApprovedVideos';
+    const dir = filters.sortOrder === 'asc' ? 1 : -1;
+
+    filtered.sort((a, b) => {
+      let cmp = 0;
+      if (sortBy === 'displayName') {
+        cmp = a.displayName.toLowerCase().localeCompare(b.displayName.toLowerCase(), 'es');
+      } else if (sortBy === 'createdAt') {
+        cmp = new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime();
+      } else if (sortBy === 'updatedAt') {
+        cmp = new Date(a.updatedAt).getTime() - new Date(b.updatedAt).getTime();
+      } else {
+        cmp = a.totalApprovedVideos - b.totalApprovedVideos;
+      }
+      if (cmp !== 0) return cmp * dir;
+      const createdCmp = new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime();
+      if (createdCmp !== 0) return createdCmp;
+      return a.id.localeCompare(b.id);
+    });
+
+    const total = filtered.length;
+    const totalPages = Math.max(1, Math.ceil(total / limit));
+    const offset = (page - 1) * limit;
+    const creators = filtered.slice(offset, offset + limit).map((c) => ({ ...c }));
+
+    return {
+      creators,
+      total,
+      page,
+      limit,
+      totalPages,
+      summary,
+    };
   }
 
   async incrementInternalViews(videoId: string): Promise<void> {

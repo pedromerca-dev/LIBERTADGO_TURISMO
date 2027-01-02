@@ -4,11 +4,17 @@
  * Activated whenever process.env.DATABASE_URL is provided.
  */
 
-import { Pool } from 'pg';
+import { Pool, PoolClient } from 'pg';
 import {
   IAuthRepository,
   ICreatorsRepository,
   VideoFilterOptions,
+  AdminModerationQueueFilters,
+  AdminModerationQueueResult,
+  AdminCreatorFilters,
+  AdminCreatorsQueryResult,
+  AdminCreatorSortBy,
+  CreatorAuditUnavailableError,
   AdminMetrics,
 } from './interfaces.ts';
 import {
@@ -23,11 +29,52 @@ import {
   VideoExternalMetrics,
 } from '../../types/creators.ts';
 import { Place } from '../../types/catalog.ts';
-import { CreatorAuditEntry } from '../../types/adminCatalog.ts';
-import { INITIAL_PLACES } from '../../data/initialPlaces.ts';
+import { AdminPlaceRecord, CreatorAuditEntry } from '../../types/adminCatalog.ts';
+import { getPlacesByIdsMap } from './placeRepository.ts';
+
+function toCatalogPlace(place: AdminPlaceRecord): Place {
+  const { createdBy: _createdBy, updatedBy: _updatedBy, ...rest } = place;
+  return rest;
+}
 
 const AUDIT_META_PREFIX = '__AUDIT_META__:';
 const AUDIT_META_SUFFIX = ':__AUDIT_END__';
+
+/**
+ * Escapes PostgreSQL LIKE/ILIKE wildcard characters (\, %, _) so user input
+ * is matched literally when paired with `ESCAPE '\'`.
+ */
+export function escapeLikePattern(value: string): string {
+  return value.replace(/[\\%_]/g, '\\$&');
+}
+
+export interface NormalizedModerationSearch {
+  textTerm: string;
+  handleTerm: string;
+  textPattern: string;
+  handlePattern: string;
+}
+
+/**
+ * Normalizes a moderation queue search string.
+ * Returns null if the query is blank or consists exclusively of `@` characters
+ * so searches like `@` or `@@` never generate `LIKE '%%'`.
+ */
+export function normalizeModerationSearchQuery(
+  raw?: string | null
+): NormalizedModerationSearch | null {
+  if (!raw) return null;
+  const textTerm = raw.trim().toLowerCase();
+  if (!textTerm) return null;
+  const handleTerm = textTerm.replace(/^@+/, '');
+  if (!handleTerm) return null;
+  return {
+    textTerm,
+    handleTerm,
+    textPattern: `%${escapeLikePattern(textTerm)}%`,
+    handlePattern: `%${escapeLikePattern(handleTerm)}%`,
+  };
+}
 
 export function serializeInternalNotes(
   action: ModerationActionType,
@@ -98,6 +145,78 @@ export function parseModerationLogRow(row: any): VideoModerationLog {
   };
 }
 
+const MAX_PG_INTEGER = 2147483647;
+
+function normalizeNullableInt(value: unknown): number | null {
+  if (value === null || value === undefined || value === '') return null;
+  const num = Number(value);
+  if (!Number.isFinite(num) || !Number.isInteger(num) || num < 0) return null;
+  return num;
+}
+
+function validateAudienceCount(
+  value: number | null | undefined,
+  fieldName: string
+): number | null | undefined {
+  if (value === undefined) return undefined;
+  if (value === null) return null;
+  if (
+    typeof value !== 'number' ||
+    !Number.isFinite(value) ||
+    !Number.isInteger(value) ||
+    value < 0 ||
+    value > MAX_PG_INTEGER
+  ) {
+    throw new Error(`${fieldName} debe ser un número entero mayor o igual a 0`);
+  }
+  return value;
+}
+
+export function mapCreatorProfileRow(row: any): CreatorProfile {
+  if (!row) return row;
+  return {
+    id: row.id,
+    userId: row.userId ?? null,
+    handle: row.handle,
+    displayName: row.displayName,
+    bio: row.bio ?? null,
+    avatarUrl: row.avatarUrl ?? null,
+    primaryPlatform: row.primaryPlatform,
+    tiktokUrl: row.tiktokUrl ?? null,
+    instagramUrl: row.instagramUrl ?? null,
+    youtubeUrl: row.youtubeUrl ?? null,
+    tiktokFollowers: normalizeNullableInt(row.tiktokFollowers),
+    instagramFollowers: normalizeNullableInt(row.instagramFollowers),
+    youtubeSubscribers: normalizeNullableInt(row.youtubeSubscribers),
+    audienceUpdatedAt: row.audienceUpdatedAt
+      ? row.audienceUpdatedAt instanceof Date
+        ? row.audienceUpdatedAt.toISOString()
+        : String(row.audienceUpdatedAt)
+      : null,
+    isPublic: Boolean(row.isPublic),
+    isVerified: Boolean(row.isVerified),
+    totalApprovedVideos: Number(row.totalApprovedVideos ?? 0),
+    createdAt: row.createdAt instanceof Date ? row.createdAt.toISOString() : String(row.createdAt),
+    updatedAt: row.updatedAt instanceof Date ? row.updatedAt.toISOString() : String(row.updatedAt),
+  };
+}
+
+const CREATOR_PROFILE_SELECT_COLUMNS = `id, user_id as "userId", handle, display_name as "displayName",
+  bio, avatar_url as "avatarUrl",
+  primary_platform as "primaryPlatform",
+  tiktok_url as "tiktokUrl",
+  instagram_url as "instagramUrl",
+  youtube_url as "youtubeUrl",
+  tiktok_followers as "tiktokFollowers",
+  instagram_followers as "instagramFollowers",
+  youtube_subscribers as "youtubeSubscribers",
+  audience_updated_at as "audienceUpdatedAt",
+  is_public as "isPublic",
+  is_verified as "isVerified",
+  total_approved_videos as "totalApprovedVideos",
+  created_at as "createdAt",
+  updated_at as "updatedAt"`;
+
 export function mapVideoSubmissionRow(row: any): VideoSubmission {
   if (!row) return row;
   let metrics = row.externalMetrics;
@@ -115,12 +234,20 @@ export function mapVideoSubmissionRow(row: any): VideoSubmission {
     externalCreatorHandle: row.externalCreatorHandle || metrics?.creatorHandle || null,
     externalCreatorDisplayName: row.externalCreatorDisplayName || metrics?.creatorDisplayName || null,
     externalCreatorAvatarUrl: row.externalCreatorAvatarUrl || metrics?.creatorAvatarUrl || null,
+    ...(Object.prototype.hasOwnProperty.call(row, 'tiktokFollowers')
+      ? { tiktokFollowers: normalizeNullableInt(row.tiktokFollowers) }
+      : {}),
+    ...(Object.prototype.hasOwnProperty.call(row, 'instagramFollowers')
+      ? { instagramFollowers: normalizeNullableInt(row.instagramFollowers) }
+      : {}),
+    ...(Object.prototype.hasOwnProperty.call(row, 'youtubeSubscribers')
+      ? { youtubeSubscribers: normalizeNullableInt(row.youtubeSubscribers) }
+      : {}),
   };
 }
 
 export class PostgresCreatorsRepository implements IAuthRepository, ICreatorsRepository {
   private pool: Pool;
-  private creatorAuditBuffer: CreatorAuditEntry[] = [];
 
   constructor(connectionString: string) {
     this.pool = new Pool({
@@ -150,6 +277,24 @@ export class PostgresCreatorsRepository implements IAuthRepository, ICreatorsRep
    */
   async close(): Promise<void> {
     await this.pool.end();
+  }
+
+  private async syncCreatorApprovedVideoCount(
+    client: PoolClient,
+    creatorProfileId: string | null | undefined
+  ): Promise<void> {
+    if (!creatorProfileId) return;
+    await client.query(
+      `UPDATE creator_profiles
+       SET total_approved_videos = (
+         SELECT COUNT(*) FILTER (WHERE status = 'APPROVED')::int
+         FROM video_submissions
+         WHERE creator_profile_id = $1
+       ),
+       updated_at = NOW()
+       WHERE id = $1`,
+      [creatorProfileId]
+    );
   }
 
 
@@ -337,6 +482,11 @@ export class PostgresCreatorsRepository implements IAuthRepository, ICreatorsRep
            VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
           [logId, id, audit.adminUserId, audit.adminName, dbPrevStatus, audit.newStatus, audit.reason || null, encodedNotes]
         );
+      }
+
+      // Synchronize creator approved video counter inside the same transaction
+      if (submission.creatorProfileId) {
+        await this.syncCreatorApprovedVideoCount(client, submission.creatorProfileId);
       }
 
       await client.query('COMMIT');
@@ -529,8 +679,26 @@ export class PostgresCreatorsRepository implements IAuthRepository, ICreatorsRep
         );
       }
 
+      const updated = res.rows[0] ? mapVideoSubmissionRow(res.rows[0]) : null;
+      const statusChanged = data.status !== undefined && data.status !== existing.status;
+      const creatorChanged =
+        data.creatorProfileId !== undefined && data.creatorProfileId !== existing.creatorProfileId;
+
+      if (updated && (statusChanged || creatorChanged)) {
+        const affectedCreatorIds = Array.from(
+          new Set(
+            [existing.creatorProfileId, updated.creatorProfileId].filter(
+              (cpId): cpId is string => Boolean(cpId)
+            )
+          )
+        ).sort();
+        for (const cpId of affectedCreatorIds) {
+          await this.syncCreatorApprovedVideoCount(client, cpId);
+        }
+      }
+
       await client.query('COMMIT');
-      return res.rows[0] ? mapVideoSubmissionRow(res.rows[0]) : null;
+      return updated;
     } catch (err) {
       await client.query('ROLLBACK');
       throw err;
@@ -552,7 +720,7 @@ export class PostgresCreatorsRepository implements IAuthRepository, ICreatorsRep
       await client.query('BEGIN');
 
       const existingRes = await client.query(
-        `SELECT id, status FROM video_submissions WHERE id = $1 FOR UPDATE`,
+        `SELECT id, status, creator_profile_id as "creatorProfileId" FROM video_submissions WHERE id = $1 FOR UPDATE`,
         [id]
       );
 
@@ -562,6 +730,7 @@ export class PostgresCreatorsRepository implements IAuthRepository, ICreatorsRep
       }
 
       const prevStatus = existingRes.rows[0].status;
+      const creatorProfileId = (existingRes.rows[0].creatorProfileId as string | null) || null;
 
       const res = await client.query(
         `UPDATE video_submissions
@@ -599,13 +768,18 @@ export class PostgresCreatorsRepository implements IAuthRepository, ICreatorsRep
       // Record audit log within the SAME atomic transaction
       if (audit) {
         const logId = `mod_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`;
-        const encodedNotes = serializeInternalNotes(audit.action, audit.changedFields, audit.internalNotes || notes);
+        const encodedNotes = serializeInternalNotes(audit.action, audit.changedFields, audit.internalNotes || null);
         const dbPrevStatus = audit.previousStatus || prevStatus || 'NONE';
         await client.query(
           `INSERT INTO video_moderation_logs (id, video_id, admin_user_id, admin_name, previous_status, new_status, reason, internal_notes)
            VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
           [logId, id, audit.adminUserId, audit.adminName, dbPrevStatus, audit.newStatus, audit.reason || null, encodedNotes]
         );
+      }
+
+      // Synchronize creator approved video counter inside the same transaction
+      if (creatorProfileId && prevStatus !== status) {
+        await this.syncCreatorApprovedVideoCount(client, creatorProfileId);
       }
 
       await client.query('COMMIT');
@@ -681,6 +855,9 @@ export class PostgresCreatorsRepository implements IAuthRepository, ICreatorsRep
               cp.display_name as "creatorDisplayName",
               cp.handle as "creatorHandle",
               cp.avatar_url as "creatorAvatarUrl",
+              cp.tiktok_followers as "tiktokFollowers",
+              cp.instagram_followers as "instagramFollowers",
+              cp.youtube_subscribers as "youtubeSubscribers",
               u.name as "userName"
        FROM video_submissions vs
        LEFT JOIN creator_profiles cp ON cp.id = vs.creator_profile_id
@@ -705,14 +882,17 @@ export class PostgresCreatorsRepository implements IAuthRepository, ICreatorsRep
       [videoIds]
     );
 
+    const placeRows = placesRes.rows as { videoId: string; placeId: string; isPrimary: boolean }[];
+    const placesMap = await getPlacesByIdsMap(placeRows.map((r) => r.placeId));
+
     const placesByVideoId: Record<string, Place[]> = {};
-    for (const row of placesRes.rows as { videoId: string; placeId: string; isPrimary: boolean }[]) {
-      const place = INITIAL_PLACES.find((p) => p.id === row.placeId);
+    for (const row of placeRows) {
+      const place = placesMap.get(row.placeId);
       if (place) {
         if (!placesByVideoId[row.videoId]) {
           placesByVideoId[row.videoId] = [];
         }
-        placesByVideoId[row.videoId].push(place);
+        placesByVideoId[row.videoId].push(toCatalogPlace(place));
       }
     }
 
@@ -761,18 +941,156 @@ export class PostgresCreatorsRepository implements IAuthRepository, ICreatorsRep
 
   async listModerationQueue(status: ModerationStatus = 'PENDING'): Promise<VideoSubmission[]> {
     const res = await this.pool.query(
-      `SELECT id, user_id as "userId", creator_profile_id as "creatorProfileId", platform, external_video_id as "externalVideoId",
-              video_url as "videoUrl", embed_url as "embedUrl", thumbnail_url as "thumbnailUrl", title, description,
-              content_type as "contentType", category, locality_id as "localityId", status, moderation_notes as "moderationNotes",
-              moderated_by as "moderatedBy", moderated_at as "moderatedAt", internal_views_count as "internalViewsCount",
-              internal_saves_count as "internalSavesCount", external_metrics as "externalMetrics",
-              created_at as "createdAt", updated_at as "updatedAt"
-       FROM video_submissions
-       WHERE status = $1
-       ORDER BY created_at ASC`,
+      `SELECT vs.id, vs.user_id as "userId", vs.creator_profile_id as "creatorProfileId", vs.platform,
+              vs.external_video_id as "externalVideoId", vs.video_url as "videoUrl", vs.embed_url as "embedUrl",
+              vs.thumbnail_url as "thumbnailUrl", vs.title, vs.description, vs.content_type as "contentType",
+              vs.category, vs.locality_id as "localityId", vs.status, vs.moderation_notes as "moderationNotes",
+              vs.moderated_by as "moderatedBy", vs.moderated_at as "moderatedAt",
+              vs.internal_views_count as "internalViewsCount", vs.internal_saves_count as "internalSavesCount",
+              vs.external_metrics as "externalMetrics", vs.created_at as "createdAt", vs.updated_at as "updatedAt",
+              cp.display_name as "creatorDisplayName",
+              cp.handle as "creatorHandle",
+              cp.avatar_url as "creatorAvatarUrl"
+       FROM video_submissions vs
+       LEFT JOIN creator_profiles cp ON cp.id = vs.creator_profile_id
+       WHERE vs.status = $1
+       ORDER BY vs.created_at ASC`,
       [status]
     );
     return res.rows.map(mapVideoSubmissionRow);
+  }
+
+  async queryModerationQueue(
+    filters: AdminModerationQueueFilters = {}
+  ): Promise<AdminModerationQueueResult> {
+    const validStatuses: ModerationStatus[] = ['PENDING', 'APPROVED', 'OBSERVED', 'REJECTED', 'HIDDEN'];
+    const page = Math.max(1, Math.floor(Number(filters.page) || 1));
+    const limit = Math.min(50, Math.max(1, Math.floor(Number(filters.limit) || 12)));
+    const offset = (page - 1) * limit;
+
+    const conditions: string[] = [];
+    const params: unknown[] = [];
+
+    if (filters.status && filters.status !== 'ALL' && validStatuses.includes(filters.status)) {
+      params.push(filters.status);
+      conditions.push(`vs.status = $${params.length}`);
+    }
+
+    if (filters.platform && filters.platform !== 'ALL') {
+      params.push(filters.platform.trim().toLowerCase());
+      conditions.push(`LOWER(vs.platform) = $${params.length}`);
+    }
+
+    if (filters.localityId && filters.localityId !== 'ALL') {
+      params.push(filters.localityId.trim().toLowerCase());
+      conditions.push(`LOWER(COALESCE(vs.locality_id, '')) = $${params.length}`);
+    }
+
+    if (filters.category && filters.category !== 'ALL') {
+      params.push(filters.category.trim().toLowerCase());
+      conditions.push(`LOWER(COALESCE(vs.category, '')) = $${params.length}`);
+    }
+
+    if (filters.hasCreator === 'linked') {
+      conditions.push(`vs.creator_profile_id IS NOT NULL`);
+    } else if (filters.hasCreator === 'external') {
+      conditions.push(`vs.creator_profile_id IS NULL`);
+    }
+
+    if (filters.hasThumbnail === 'with') {
+      conditions.push(`vs.thumbnail_url IS NOT NULL AND BTRIM(vs.thumbnail_url) <> ''`);
+    } else if (filters.hasThumbnail === 'without') {
+      conditions.push(`(vs.thumbnail_url IS NULL OR BTRIM(vs.thumbnail_url) = '')`);
+    }
+
+    const normalizedSearch = normalizeModerationSearchQuery(filters.q);
+    if (normalizedSearch) {
+      params.push(normalizedSearch.textPattern);
+      const qIdx = params.length;
+      params.push(normalizedSearch.handlePattern);
+      const qHandleIdx = params.length;
+
+      conditions.push(`(
+        LOWER(vs.title) LIKE $${qIdx} ESCAPE '\\'
+        OR LOWER(COALESCE(vs.description, '')) LIKE $${qIdx} ESCAPE '\\'
+        OR LOWER(vs.id) LIKE $${qIdx} ESCAPE '\\'
+        OR LOWER(vs.external_video_id) LIKE $${qIdx} ESCAPE '\\'
+        OR LOWER(COALESCE(cp.handle, '')) LIKE $${qHandleIdx} ESCAPE '\\'
+        OR LOWER(COALESCE(cp.display_name, '')) LIKE $${qIdx} ESCAPE '\\'
+        OR LOWER(COALESCE(vs.external_metrics->>'creatorHandle', '')) LIKE $${qHandleIdx} ESCAPE '\\'
+        OR LOWER(COALESCE(vs.external_metrics->>'creatorDisplayName', '')) LIKE $${qIdx} ESCAPE '\\'
+      )`);
+    }
+
+    const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
+    const limitIdx = params.length + 1;
+    const offsetIdx = params.length + 2;
+
+    const sql = `
+      WITH counts AS (
+        SELECT
+          COUNT(*)::int AS "ALL",
+          COUNT(*) FILTER (WHERE status = 'PENDING')::int AS "PENDING",
+          COUNT(*) FILTER (WHERE status = 'APPROVED')::int AS "APPROVED",
+          COUNT(*) FILTER (WHERE status = 'OBSERVED')::int AS "OBSERVED",
+          COUNT(*) FILTER (WHERE status = 'REJECTED')::int AS "REJECTED",
+          COUNT(*) FILTER (WHERE status = 'HIDDEN')::int AS "HIDDEN"
+        FROM video_submissions
+      ),
+      filtered_ids AS (
+        SELECT vs.id
+        FROM video_submissions vs
+        LEFT JOIN creator_profiles cp ON cp.id = vs.creator_profile_id
+        ${whereClause}
+      ),
+      filtered_total AS (
+        SELECT COUNT(*)::int AS total FROM filtered_ids
+      ),
+      paged AS (
+        SELECT vs.id, vs.user_id as "userId", vs.creator_profile_id as "creatorProfileId", vs.platform,
+               vs.external_video_id as "externalVideoId", vs.video_url as "videoUrl", vs.embed_url as "embedUrl",
+               vs.thumbnail_url as "thumbnailUrl", vs.title, vs.description, vs.content_type as "contentType",
+               vs.category, vs.locality_id as "localityId", vs.status, vs.moderation_notes as "moderationNotes",
+               vs.moderated_by as "moderatedBy", vs.moderated_at as "moderatedAt",
+               vs.internal_views_count as "internalViewsCount", vs.internal_saves_count as "internalSavesCount",
+               vs.external_metrics as "externalMetrics", vs.created_at as "createdAt", vs.updated_at as "updatedAt",
+               cp.display_name as "creatorDisplayName",
+               cp.handle as "creatorHandle",
+               cp.avatar_url as "creatorAvatarUrl"
+        FROM video_submissions vs
+        INNER JOIN filtered_ids fi ON fi.id = vs.id
+        LEFT JOIN creator_profiles cp ON cp.id = vs.creator_profile_id
+        ORDER BY vs.created_at DESC, vs.id DESC
+        LIMIT $${limitIdx} OFFSET $${offsetIdx}
+      )
+      SELECT
+        (SELECT row_to_json(counts) FROM counts) AS "countsByStatus",
+        (SELECT total FROM filtered_total) AS "total",
+        COALESCE((SELECT json_agg(p ORDER BY p."createdAt" DESC, p.id DESC) FROM paged p), '[]'::json) AS "videos"
+    `;
+
+    const res = await this.pool.query(sql, [...params, limit, offset]);
+    const row = res.rows[0] || {};
+    const total = Number(row.total) || 0;
+    const rawCounts = row.countsByStatus || {};
+    const countsByStatus: Record<ModerationStatus | 'ALL', number> = {
+      ALL: Number(rawCounts.ALL) || 0,
+      PENDING: Number(rawCounts.PENDING) || 0,
+      APPROVED: Number(rawCounts.APPROVED) || 0,
+      OBSERVED: Number(rawCounts.OBSERVED) || 0,
+      REJECTED: Number(rawCounts.REJECTED) || 0,
+      HIDDEN: Number(rawCounts.HIDDEN) || 0,
+    };
+    const rawVideos = Array.isArray(row.videos) ? row.videos : [];
+
+    return {
+      videos: rawVideos.map(mapVideoSubmissionRow),
+      total,
+      page,
+      limit,
+      totalPages: Math.max(1, Math.ceil(total / limit)),
+      countsByStatus,
+    };
   }
 
   async addModerationLog(log: {
@@ -890,10 +1208,11 @@ export class PostgresCreatorsRepository implements IAuthRepository, ICreatorsRep
           now,
         ]
       );
-    } catch {
-      // In-memory fallback if creator_audit_logs table has not been migrated yet
-      this.creatorAuditBuffer.unshift(record);
-      if (this.creatorAuditBuffer.length > 500) this.creatorAuditBuffer.pop();
+    } catch (err: any) {
+      if (err?.code === '42P01') {
+        throw new CreatorAuditUnavailableError();
+      }
+      throw err;
     }
 
     return record;
@@ -939,12 +1258,11 @@ export class PostgresCreatorsRepository implements IAuthRepository, ICreatorsRep
           createdAt: r.createdAt ? new Date(r.createdAt).toISOString() : new Date().toISOString(),
         };
       });
-    } catch {
-      let filtered = this.creatorAuditBuffer;
-      if (creatorId && creatorId !== 'all') {
-        filtered = filtered.filter((l) => l.creatorId === creatorId);
+    } catch (err: any) {
+      if (err?.code === '42P01') {
+        throw new CreatorAuditUnavailableError();
       }
-      return filtered.slice(0, limit);
+      throw err;
     }
   }
 
@@ -988,8 +1306,12 @@ export class PostgresCreatorsRepository implements IAuthRepository, ICreatorsRep
       [videoId]
     );
     const placeIds = res.rows.map((r: { placeId: string }) => r.placeId);
+    const placesMap = await getPlacesByIdsMap(placeIds);
     return placeIds
-      .map((id) => INITIAL_PLACES.find((p) => p.id === id))
+      .map((id) => {
+        const place = placesMap.get(id);
+        return place ? toCatalogPlace(place) : undefined;
+      })
       .filter((p): p is Place => p !== undefined);
   }
 
@@ -1003,10 +1325,11 @@ export class PostgresCreatorsRepository implements IAuthRepository, ICreatorsRep
       `SELECT video_id as "videoId", place_id as "placeId" FROM video_places WHERE video_id = ANY($1::text[]) ORDER BY is_primary DESC, created_at ASC`,
       [videoIds]
     );
+    const placesMap = await getPlacesByIdsMap(res.rows.map((r: { placeId: string }) => r.placeId));
     for (const r of res.rows) {
-      const place = INITIAL_PLACES.find((p) => p.id === r.placeId);
+      const place = placesMap.get(r.placeId);
       if (place && map[r.videoId]) {
-        map[r.videoId].push(place);
+        map[r.videoId].push(toCatalogPlace(place));
       }
     }
     return map;
@@ -1024,6 +1347,9 @@ export class PostgresCreatorsRepository implements IAuthRepository, ICreatorsRep
               cp.display_name as "creatorDisplayName",
               cp.handle as "creatorHandle",
               cp.avatar_url as "creatorAvatarUrl",
+              cp.tiktok_followers as "tiktokFollowers",
+              cp.instagram_followers as "instagramFollowers",
+              cp.youtube_subscribers as "youtubeSubscribers",
               u.name as "userName"
        FROM video_submissions vs
        INNER JOIN video_places vp ON vp.video_id = vs.id
@@ -1039,68 +1365,38 @@ export class PostgresCreatorsRepository implements IAuthRepository, ICreatorsRep
  
   async findCreatorProfileByUserId(userId: string): Promise<CreatorProfile | null> {
     const res = await this.pool.query(
-      `SELECT id, user_id as "userId", handle, display_name as "displayName",
-              bio, avatar_url as "avatarUrl",
-              primary_platform as "primaryPlatform",
-              tiktok_url as "tiktokUrl",
-              instagram_url as "instagramUrl",
-              youtube_url as "youtubeUrl",
-              is_public as "isPublic",
-              is_verified as "isVerified",
-              total_approved_videos as "totalApprovedVideos",
-              created_at as "createdAt",
-              updated_at as "updatedAt"
+      `SELECT ${CREATOR_PROFILE_SELECT_COLUMNS}
        FROM creator_profiles
        WHERE user_id = $1
        LIMIT 1`,
       [userId]
     );
 
-    return res.rows[0] || null;
+    return res.rows[0] ? mapCreatorProfileRow(res.rows[0]) : null;
   }
 
   async findCreatorProfileById(id: string): Promise<CreatorProfile | null> {
     const res = await this.pool.query(
-      `SELECT id, user_id as "userId", handle, display_name as "displayName",
-              bio, avatar_url as "avatarUrl",
-              primary_platform as "primaryPlatform",
-              tiktok_url as "tiktokUrl",
-              instagram_url as "instagramUrl",
-              youtube_url as "youtubeUrl",
-              is_public as "isPublic",
-              is_verified as "isVerified",
-              total_approved_videos as "totalApprovedVideos",
-              created_at as "createdAt",
-              updated_at as "updatedAt"
+      `SELECT ${CREATOR_PROFILE_SELECT_COLUMNS}
        FROM creator_profiles
        WHERE id = $1
        LIMIT 1`,
       [id]
     );
 
-    return res.rows[0] || null;
+    return res.rows[0] ? mapCreatorProfileRow(res.rows[0]) : null;
   }
 
   async findCreatorProfileByHandle(handle: string): Promise<CreatorProfile | null> {
     const res = await this.pool.query(
-      `SELECT id, user_id as "userId", handle, display_name as "displayName",
-              bio, avatar_url as "avatarUrl",
-              primary_platform as "primaryPlatform",
-              tiktok_url as "tiktokUrl",
-              instagram_url as "instagramUrl",
-              youtube_url as "youtubeUrl",
-              is_public as "isPublic",
-              is_verified as "isVerified",
-              total_approved_videos as "totalApprovedVideos",
-              created_at as "createdAt",
-              updated_at as "updatedAt"
+      `SELECT ${CREATOR_PROFILE_SELECT_COLUMNS}
        FROM creator_profiles
        WHERE LOWER(handle) = LOWER($1)
        LIMIT 1`,
       [handle]
     );
 
-    return res.rows[0] || null;
+    return res.rows[0] ? mapCreatorProfileRow(res.rows[0]) : null;
   }
 
   // Mantiene la compatibilidad con perfiles vinculados a una cuenta.
@@ -1114,18 +1410,43 @@ export class PostgresCreatorsRepository implements IAuthRepository, ICreatorsRep
     tiktokUrl?: string | null;
     instagramUrl?: string | null;
     youtubeUrl?: string | null;
+    tiktokFollowers?: number | null;
+    instagramFollowers?: number | null;
+    youtubeSubscribers?: number | null;
+    audienceUpdatedAt?: string | null;
     isPublic: boolean;
     isVerified?: boolean;
   }): Promise<CreatorProfile> {
     const id = `cp_${Date.now()}_${Math.random().toString(36).substring(2, 8)}`;
 
+    const hasTiktok = data.tiktokFollowers !== undefined;
+    const hasInstagram = data.instagramFollowers !== undefined;
+    const hasYoutube = data.youtubeSubscribers !== undefined;
+    const hasAudienceUpdatedAt = data.audienceUpdatedAt !== undefined;
+
+    const tiktokFollowers = hasTiktok
+      ? validateAudienceCount(data.tiktokFollowers, 'Seguidores de TikTok') ?? null
+      : null;
+    const instagramFollowers = hasInstagram
+      ? validateAudienceCount(data.instagramFollowers, 'Seguidores de Instagram') ?? null
+      : null;
+    const youtubeSubscribers = hasYoutube
+      ? validateAudienceCount(data.youtubeSubscribers, 'Suscriptores de YouTube') ?? null
+      : null;
+    const audienceUpdatedAt = hasAudienceUpdatedAt
+      ? data.audienceUpdatedAt ?? null
+      : tiktokFollowers !== null || instagramFollowers !== null || youtubeSubscribers !== null
+        ? new Date().toISOString()
+        : null;
+
     const res = await this.pool.query(
       `INSERT INTO creator_profiles (
         id, user_id, handle, display_name, bio, avatar_url,
         primary_platform, tiktok_url, instagram_url, youtube_url,
+        tiktok_followers, instagram_followers, youtube_subscribers, audience_updated_at,
         is_public, is_verified
       )
-      VALUES ($1, $2, LOWER($3), $4, $5, $6, $7, $8, $9, $10, $11, $12)
+      VALUES ($1, $2, LOWER($3), $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
       ON CONFLICT (user_id) WHERE user_id IS NOT NULL
       DO UPDATE SET
         handle = EXCLUDED.handle,
@@ -1136,21 +1457,21 @@ export class PostgresCreatorsRepository implements IAuthRepository, ICreatorsRep
         tiktok_url = EXCLUDED.tiktok_url,
         instagram_url = EXCLUDED.instagram_url,
         youtube_url = EXCLUDED.youtube_url,
+        tiktok_followers = CASE WHEN $17::boolean THEN EXCLUDED.tiktok_followers ELSE creator_profiles.tiktok_followers END,
+        instagram_followers = CASE WHEN $18::boolean THEN EXCLUDED.instagram_followers ELSE creator_profiles.instagram_followers END,
+        youtube_subscribers = CASE WHEN $19::boolean THEN EXCLUDED.youtube_subscribers ELSE creator_profiles.youtube_subscribers END,
+        audience_updated_at = CASE
+          WHEN $20::boolean THEN EXCLUDED.audience_updated_at
+          WHEN ($17::boolean AND EXCLUDED.tiktok_followers IS DISTINCT FROM creator_profiles.tiktok_followers)
+            OR ($18::boolean AND EXCLUDED.instagram_followers IS DISTINCT FROM creator_profiles.instagram_followers)
+            OR ($19::boolean AND EXCLUDED.youtube_subscribers IS DISTINCT FROM creator_profiles.youtube_subscribers)
+          THEN NOW()
+          ELSE creator_profiles.audience_updated_at
+        END,
         is_public = EXCLUDED.is_public,
         is_verified = EXCLUDED.is_verified,
         updated_at = NOW()
-      RETURNING id, user_id as "userId", handle,
-                display_name as "displayName", bio,
-                avatar_url as "avatarUrl",
-                primary_platform as "primaryPlatform",
-                tiktok_url as "tiktokUrl",
-                instagram_url as "instagramUrl",
-                youtube_url as "youtubeUrl",
-                is_public as "isPublic",
-                is_verified as "isVerified",
-                total_approved_videos as "totalApprovedVideos",
-                created_at as "createdAt",
-                updated_at as "updatedAt"`,
+      RETURNING ${CREATOR_PROFILE_SELECT_COLUMNS}`,
       [
         id,
         data.userId,
@@ -1162,12 +1483,20 @@ export class PostgresCreatorsRepository implements IAuthRepository, ICreatorsRep
         data.tiktokUrl ?? null,
         data.instagramUrl ?? null,
         data.youtubeUrl ?? null,
+        tiktokFollowers,
+        instagramFollowers,
+        youtubeSubscribers,
+        audienceUpdatedAt,
         data.isPublic,
-        data.isVerified ?? false
+        data.isVerified ?? false,
+        hasTiktok,
+        hasInstagram,
+        hasYoutube,
+        hasAudienceUpdatedAt,
       ]
     );
 
-    return res.rows[0];
+    return mapCreatorProfileRow(res.rows[0]);
   }
 
   // Crea un creador independiente, sin cuenta de usuario obligatoria.
@@ -1181,30 +1510,39 @@ export class PostgresCreatorsRepository implements IAuthRepository, ICreatorsRep
     tiktokUrl?: string | null;
     instagramUrl?: string | null;
     youtubeUrl?: string | null;
+    tiktokFollowers?: number | null;
+    instagramFollowers?: number | null;
+    youtubeSubscribers?: number | null;
+    audienceUpdatedAt?: string | null;
     isPublic: boolean;
     isVerified?: boolean;
   }): Promise<CreatorProfile> {
     const id = `cp_${Date.now()}_${Math.random().toString(36).substring(2, 8)}`;
 
+    const tiktokFollowers =
+      validateAudienceCount(data.tiktokFollowers, 'Seguidores de TikTok') ?? null;
+    const instagramFollowers =
+      validateAudienceCount(data.instagramFollowers, 'Seguidores de Instagram') ?? null;
+    const youtubeSubscribers =
+      validateAudienceCount(data.youtubeSubscribers, 'Suscriptores de YouTube') ?? null;
+    const hasAudienceValues =
+      tiktokFollowers !== null || instagramFollowers !== null || youtubeSubscribers !== null;
+    const audienceUpdatedAt =
+      data.audienceUpdatedAt !== undefined
+        ? data.audienceUpdatedAt
+        : hasAudienceValues
+          ? new Date().toISOString()
+          : null;
+
     const res = await this.pool.query(
       `INSERT INTO creator_profiles (
         id, user_id, handle, display_name, bio, avatar_url,
         primary_platform, tiktok_url, instagram_url, youtube_url,
+        tiktok_followers, instagram_followers, youtube_subscribers, audience_updated_at,
         is_public, is_verified
       )
-      VALUES ($1, $2, LOWER($3), $4, $5, $6, $7, $8, $9, $10, $11, $12)
-      RETURNING id, user_id as "userId", handle,
-                display_name as "displayName", bio,
-                avatar_url as "avatarUrl",
-                primary_platform as "primaryPlatform",
-                tiktok_url as "tiktokUrl",
-                instagram_url as "instagramUrl",
-                youtube_url as "youtubeUrl",
-                is_public as "isPublic",
-                is_verified as "isVerified",
-                total_approved_videos as "totalApprovedVideos",
-                created_at as "createdAt",
-                updated_at as "updatedAt"`,
+      VALUES ($1, $2, LOWER($3), $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
+      RETURNING ${CREATOR_PROFILE_SELECT_COLUMNS}`,
       [
         id,
         data.userId ?? null,
@@ -1216,12 +1554,16 @@ export class PostgresCreatorsRepository implements IAuthRepository, ICreatorsRep
         data.tiktokUrl ?? null,
         data.instagramUrl ?? null,
         data.youtubeUrl ?? null,
+        tiktokFollowers,
+        instagramFollowers,
+        youtubeSubscribers,
+        audienceUpdatedAt,
         data.isPublic,
-        data.isVerified ?? false
+        data.isVerified ?? false,
       ]
     );
 
-    return res.rows[0];
+    return mapCreatorProfileRow(res.rows[0]);
   }
 
   // Actualiza un creador por su ID, nunca por el usuario administrador.
@@ -1237,10 +1579,24 @@ export class PostgresCreatorsRepository implements IAuthRepository, ICreatorsRep
       tiktokUrl: string | null;
       instagramUrl: string | null;
       youtubeUrl: string | null;
+      tiktokFollowers: number | null;
+      instagramFollowers: number | null;
+      youtubeSubscribers: number | null;
+      audienceUpdatedAt: string | null;
       isPublic: boolean;
       isVerified: boolean;
     }>
   ): Promise<CreatorProfile | null> {
+    if (data.tiktokFollowers !== undefined) {
+      validateAudienceCount(data.tiktokFollowers, 'Seguidores de TikTok');
+    }
+    if (data.instagramFollowers !== undefined) {
+      validateAudienceCount(data.instagramFollowers, 'Seguidores de Instagram');
+    }
+    if (data.youtubeSubscribers !== undefined) {
+      validateAudienceCount(data.youtubeSubscribers, 'Suscriptores de YouTube');
+    }
+
     const columnMap: Record<string, string> = {
       userId: 'user_id',
       handle: 'handle',
@@ -1251,8 +1607,12 @@ export class PostgresCreatorsRepository implements IAuthRepository, ICreatorsRep
       tiktokUrl: 'tiktok_url',
       instagramUrl: 'instagram_url',
       youtubeUrl: 'youtube_url',
+      tiktokFollowers: 'tiktok_followers',
+      instagramFollowers: 'instagram_followers',
+      youtubeSubscribers: 'youtube_subscribers',
+      audienceUpdatedAt: 'audience_updated_at',
       isPublic: 'is_public',
-      isVerified: 'is_verified'
+      isVerified: 'is_verified',
     };
 
     const params: unknown[] = [];
@@ -1264,9 +1624,10 @@ export class PostgresCreatorsRepository implements IAuthRepository, ICreatorsRep
       const column = columnMap[key];
       if (!column) continue;
 
-      params.push(key === 'handle' && typeof value === 'string'
-        ? value.trim().toLowerCase()
-        : value
+      params.push(
+        key === 'handle' && typeof value === 'string'
+          ? value.trim().toLowerCase()
+          : value
       );
 
       setClauses.push(`${column} = $${params.length}`);
@@ -1284,48 +1645,145 @@ export class PostgresCreatorsRepository implements IAuthRepository, ICreatorsRep
       `UPDATE creator_profiles
        SET ${setClauses.join(', ')}
        WHERE id = $${params.length}
-       RETURNING id, user_id as "userId", handle,
-                 display_name as "displayName", bio,
-                 avatar_url as "avatarUrl",
-                 primary_platform as "primaryPlatform",
-                 tiktok_url as "tiktokUrl",
-                 instagram_url as "instagramUrl",
-                 youtube_url as "youtubeUrl",
-                 is_public as "isPublic",
-                 is_verified as "isVerified",
-                 total_approved_videos as "totalApprovedVideos",
-                 created_at as "createdAt",
-                 updated_at as "updatedAt"`,
+       RETURNING ${CREATOR_PROFILE_SELECT_COLUMNS}`,
       params
     );
 
-    return res.rows[0] || null;
+    return res.rows[0] ? mapCreatorProfileRow(res.rows[0]) : null;
   }
 
 
   async listPublicCreators(): Promise<CreatorProfile[]> {
     const res = await this.pool.query(
-      `SELECT id, user_id as "userId", handle, display_name as "displayName", bio, avatar_url as "avatarUrl",
-              primary_platform as "primaryPlatform", tiktok_url as "tiktokUrl", instagram_url as "instagramUrl",
-              youtube_url as "youtubeUrl", is_public as "isPublic", is_verified as "isVerified",
-              total_approved_videos as "totalApprovedVideos", created_at as "createdAt", updated_at as "updatedAt"
+      `SELECT ${CREATOR_PROFILE_SELECT_COLUMNS}
        FROM creator_profiles
        WHERE is_public = TRUE
        ORDER BY total_approved_videos DESC, created_at DESC`
     );
-    return res.rows;
+    return res.rows.map(mapCreatorProfileRow);
   }
 
   async listAllCreators(): Promise<CreatorProfile[]> {
     const res = await this.pool.query(
-      `SELECT id, user_id as "userId", handle, display_name as "displayName", bio, avatar_url as "avatarUrl",
-              primary_platform as "primaryPlatform", tiktok_url as "tiktokUrl", instagram_url as "instagramUrl",
-              youtube_url as "youtubeUrl", is_public as "isPublic", is_verified as "isVerified",
-              total_approved_videos as "totalApprovedVideos", created_at as "createdAt", updated_at as "updatedAt"
+      `SELECT ${CREATOR_PROFILE_SELECT_COLUMNS}
        FROM creator_profiles
        ORDER BY total_approved_videos DESC, created_at DESC`
     );
-    return res.rows;
+    return res.rows.map(mapCreatorProfileRow);
+  }
+
+  async queryAdminCreators(filters: AdminCreatorFilters = {}): Promise<AdminCreatorsQueryResult> {
+    const page = Math.max(1, Math.floor(Number(filters.page) || 1));
+    const limit = Math.min(100, Math.max(1, Math.floor(Number(filters.limit) || 12)));
+    const offset = (page - 1) * limit;
+
+    const conditions: string[] = [];
+    const params: unknown[] = [];
+
+    const normalizedSearch = normalizeModerationSearchQuery(filters.q);
+    if (normalizedSearch) {
+      params.push(normalizedSearch.textPattern, normalizedSearch.handlePattern);
+      const textIdx = params.length - 1;
+      const handleIdx = params.length;
+      conditions.push(
+        `(LOWER(handle) LIKE $${handleIdx} ESCAPE '\\' OR LOWER(display_name) LIKE $${textIdx} ESCAPE '\\' OR LOWER(COALESCE(bio, '')) LIKE $${textIdx} ESCAPE '\\')`
+      );
+    }
+
+    if (filters.platform && filters.platform !== 'ALL') {
+      params.push(filters.platform);
+      conditions.push(`primary_platform = $${params.length}`);
+    }
+
+    if (typeof filters.isVerified === 'boolean') {
+      params.push(filters.isVerified);
+      conditions.push(`is_verified = $${params.length}`);
+    }
+
+    if (typeof filters.isPublic === 'boolean') {
+      params.push(filters.isPublic);
+      conditions.push(`is_public = $${params.length}`);
+    }
+
+    if (filters.hasAvatar === 'with') {
+      conditions.push(`NULLIF(BTRIM(COALESCE(avatar_url, '')), '') IS NOT NULL`);
+    } else if (filters.hasAvatar === 'without') {
+      conditions.push(`NULLIF(BTRIM(COALESCE(avatar_url, '')), '') IS NULL`);
+    }
+
+    if (filters.hasUserLink === 'linked') {
+      conditions.push(`user_id IS NOT NULL`);
+    } else if (filters.hasUserLink === 'independent') {
+      conditions.push(`user_id IS NULL`);
+    }
+
+    if (filters.hasApprovedVideos === 'with') {
+      conditions.push(`total_approved_videos > 0`);
+    } else if (filters.hasApprovedVideos === 'without') {
+      conditions.push(`total_approved_videos = 0`);
+    }
+
+    const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
+
+    const sortColumnMap: Record<AdminCreatorSortBy, string> = {
+      displayName: 'LOWER(display_name)',
+      createdAt: 'created_at',
+      updatedAt: 'updated_at',
+      totalApprovedVideos: 'total_approved_videos',
+    };
+    const sortBy: AdminCreatorSortBy =
+      filters.sortBy && filters.sortBy in sortColumnMap ? filters.sortBy : 'totalApprovedVideos';
+    const sortOrder = filters.sortOrder === 'asc' ? 'ASC' : 'DESC';
+    const orderByClause = `ORDER BY ${sortColumnMap[sortBy]} ${sortOrder}, created_at DESC, id ASC`;
+
+    const summaryRes = await this.pool.query(
+      `SELECT COUNT(*)::int as total,
+              COUNT(*) FILTER (WHERE is_public = TRUE)::int as "publicCount",
+              COUNT(*) FILTER (WHERE is_public = FALSE)::int as "hiddenCount",
+              COUNT(*) FILTER (WHERE is_verified = TRUE)::int as "verifiedCount",
+              COUNT(*) FILTER (WHERE user_id IS NOT NULL)::int as "linkedUserCount",
+              COUNT(*) FILTER (WHERE total_approved_videos > 0)::int as "withApprovedVideosCount",
+              COUNT(*) FILTER (WHERE NULLIF(BTRIM(COALESCE(avatar_url, '')), '') IS NULL)::int as "withoutAvatarCount"
+       FROM creator_profiles`
+    );
+
+    const countRes = await this.pool.query(
+      `SELECT COUNT(*)::int as total FROM creator_profiles ${whereClause}`,
+      params
+    );
+    const total = Number(countRes.rows[0]?.total || 0);
+    const totalPages = Math.max(1, Math.ceil(total / limit));
+
+    const dataParams = [...params, limit, offset];
+    const limitIdx = dataParams.length - 1;
+    const offsetIdx = dataParams.length;
+
+    const dataRes = await this.pool.query(
+      `SELECT ${CREATOR_PROFILE_SELECT_COLUMNS}
+       FROM creator_profiles
+       ${whereClause}
+       ${orderByClause}
+       LIMIT $${limitIdx} OFFSET $${offsetIdx}`,
+      dataParams
+    );
+
+    const summaryRow = summaryRes.rows[0] || {};
+    return {
+      creators: dataRes.rows.map(mapCreatorProfileRow),
+      total,
+      page,
+      limit,
+      totalPages,
+      summary: {
+        total: Number(summaryRow.total || 0),
+        publicCount: Number(summaryRow.publicCount || 0),
+        hiddenCount: Number(summaryRow.hiddenCount || 0),
+        verifiedCount: Number(summaryRow.verifiedCount || 0),
+        linkedUserCount: Number(summaryRow.linkedUserCount || 0),
+        withApprovedVideosCount: Number(summaryRow.withApprovedVideosCount || 0),
+        withoutAvatarCount: Number(summaryRow.withoutAvatarCount || 0),
+      },
+    };
   }
 
   async incrementInternalViews(videoId: string): Promise<void> {
@@ -1429,14 +1887,17 @@ export class PostgresCreatorsRepository implements IAuthRepository, ICreatorsRep
       [videoIds]
     );
 
+    const placeRows = placesRes.rows as { videoId: string; placeId: string; isPrimary: boolean }[];
+    const placesMap = await getPlacesByIdsMap(placeRows.map((r) => r.placeId));
+
     const placesByVideoId: Record<string, Place[]> = {};
-    for (const row of placesRes.rows as { videoId: string; placeId: string; isPrimary: boolean }[]) {
-      const place = INITIAL_PLACES.find((p) => p.id === row.placeId);
+    for (const row of placeRows) {
+      const place = placesMap.get(row.placeId);
       if (place) {
         if (!placesByVideoId[row.videoId]) {
           placesByVideoId[row.videoId] = [];
         }
-        placesByVideoId[row.videoId].push(place);
+        placesByVideoId[row.videoId].push(toCatalogPlace(place));
       }
     }
 

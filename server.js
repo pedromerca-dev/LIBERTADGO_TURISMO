@@ -47560,6 +47560,47 @@ function getPlaceRepository() {
 function setPlaceRepositoryInstance(repo) {
   placeRepositoryInstance = repo;
 }
+async function getPlacesByIdsMap(placeIds) {
+  const uniqueIds = Array.from(new Set(placeIds.map((id) => id.trim()).filter(Boolean)));
+  const map = /* @__PURE__ */ new Map();
+  if (uniqueIds.length === 0) return map;
+  const repo = getPlaceRepository();
+  const places = repo.getPlacesByIds ? await repo.getPlacesByIds(uniqueIds) : (await Promise.all(uniqueIds.map((id) => repo.getPlaceById(id)))).filter(
+    (p) => p !== null
+  );
+  for (const place of places) {
+    map.set(place.id, place);
+  }
+  return map;
+}
+async function validatePlaceIdsForAssociation(placeIds, existingAllowedIds) {
+  const uniqueIds = Array.from(new Set(placeIds));
+  if (uniqueIds.length === 0) {
+    return { uniqueIds: [], missingIds: [], unpublishedIds: [] };
+  }
+  const placesMap = await getPlacesByIdsMap(uniqueIds);
+  const missingIds = [];
+  const unpublishedIds = [];
+  for (const id of uniqueIds) {
+    const place = placesMap.get(id);
+    if (!place) {
+      missingIds.push(id);
+    } else if (place.status !== "PUBLISHED" && !existingAllowedIds?.has(id)) {
+      unpublishedIds.push(id);
+    }
+  }
+  return { uniqueIds, missingIds, unpublishedIds };
+}
+function formatPlaceValidationError(result) {
+  const parts = [];
+  if (result.missingIds.length > 0) {
+    parts.push(`Los siguientes lugares no existen en el cat\xE1logo tur\xEDstico: ${result.missingIds.join(", ")}`);
+  }
+  if (result.unpublishedIds.length > 0) {
+    parts.push(`Los siguientes lugares no est\xE1n publicados y no pueden asociarse: ${result.unpublishedIds.join(", ")}`);
+  }
+  return parts.length > 0 ? parts.join(". ") : null;
+}
 var PlaceRepository, placeRepositoryInstance;
 var init_placeRepository = __esm({
   "src/server/repositories/placeRepository.ts"() {
@@ -47653,6 +47694,18 @@ var init_placeRepository = __esm({
       }
       async getPlaceById(id) {
         return this.places.get(id) || null;
+      }
+      async getPlacesByIds(ids) {
+        const result = [];
+        const seen = /* @__PURE__ */ new Set();
+        for (const rawId of ids) {
+          const id = rawId.trim();
+          if (!id || seen.has(id)) continue;
+          seen.add(id);
+          const place = this.places.get(id);
+          if (place) result.push(place);
+        }
+        return result;
       }
       async getPlaceBySlug(slug) {
         for (const p of this.places.values()) {
@@ -48064,16 +48117,33 @@ var init_placeRepository = __esm({
           total: places.length
         };
       }
+      async isImageUrlInUse(urlOrKey) {
+        const needle = urlOrKey.trim();
+        if (!needle) return false;
+        const suffix = needle.startsWith("places/") ? `/${needle}` : null;
+        for (const place of this.places.values()) {
+          for (const img of place.images || []) {
+            if (img.url === needle || suffix && img.url.endsWith(suffix)) {
+              return true;
+            }
+          }
+        }
+        return false;
+      }
     };
     placeRepositoryInstance = null;
   }
 });
 
 // src/server/repositories/memoryCreatorsRepository.ts
+function toCatalogPlace(place) {
+  const { createdBy: _createdBy, updatedBy: _updatedBy, ...rest } = place;
+  return rest;
+}
 var MemoryCreatorsRepository;
 var init_memoryCreatorsRepository = __esm({
   "src/server/repositories/memoryCreatorsRepository.ts"() {
-    init_initialPlaces();
+    init_placeRepository();
     MemoryCreatorsRepository = class {
       constructor() {
         this.users = /* @__PURE__ */ new Map();
@@ -48086,6 +48156,19 @@ var init_memoryCreatorsRepository = __esm({
         this.savedVideos = /* @__PURE__ */ new Map();
       }
       // key: `${userId}_${videoId}`
+      syncCreatorApprovedVideoCount(creatorProfileId) {
+        if (!creatorProfileId) return;
+        const profile = this.creatorProfiles.get(creatorProfileId);
+        if (!profile) return;
+        let count = 0;
+        for (const sub of this.videoSubmissions.values()) {
+          if (sub.creatorProfileId === creatorProfileId && sub.status === "APPROVED") {
+            count += 1;
+          }
+        }
+        profile.totalApprovedVideos = count;
+        profile.updatedAt = (/* @__PURE__ */ new Date()).toISOString();
+      }
       // --- IAuthRepository ---
       async findUserByEmail(email) {
         const normalized = email.toLowerCase().trim();
@@ -48186,6 +48269,9 @@ var init_memoryCreatorsRepository = __esm({
             changedFields: audit.changedFields || null
           });
         }
+        if (submission.creatorProfileId) {
+          this.syncCreatorApprovedVideoCount(submission.creatorProfileId);
+        }
         return { ...submission };
       }
       async updateSubmission(id, data, placeIds, primaryPlaceId, audit) {
@@ -48265,6 +48351,16 @@ var init_memoryCreatorsRepository = __esm({
             changedFields: audit.changedFields || null
           });
         }
+        const statusChanged = data.status !== void 0 && data.status !== sub.status;
+        const creatorChanged = data.creatorProfileId !== void 0 && data.creatorProfileId !== sub.creatorProfileId;
+        if (statusChanged || creatorChanged) {
+          const affectedCreatorIds = /* @__PURE__ */ new Set();
+          if (sub.creatorProfileId) affectedCreatorIds.add(sub.creatorProfileId);
+          if (updated.creatorProfileId) affectedCreatorIds.add(updated.creatorProfileId);
+          for (const cpId of affectedCreatorIds) {
+            this.syncCreatorApprovedVideoCount(cpId);
+          }
+        }
         return { ...updated };
       }
       async updateSubmissionStatus(id, status, notes, adminUserId, audit, placeIds) {
@@ -48292,9 +48388,12 @@ var init_memoryCreatorsRepository = __esm({
             previousStatus: audit.previousStatus ?? prevStatus,
             newStatus: audit.newStatus ?? status,
             reason: audit.reason || null,
-            internalNotes: audit.internalNotes || notes || null,
+            internalNotes: audit.internalNotes || null,
             changedFields: audit.changedFields || null
           });
+        }
+        if (sub.creatorProfileId && prevStatus !== status) {
+          this.syncCreatorApprovedVideoCount(sub.creatorProfileId);
         }
         return { ...updated };
       }
@@ -48379,7 +48478,90 @@ var init_memoryCreatorsRepository = __esm({
         const list = Array.from(this.videoSubmissions.values()).filter((v) => v.status === status).sort(
           (a, b) => new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime()
         );
-        return list.map((v) => ({ ...v }));
+        return list.map((v) => {
+          const creatorProfile = v.creatorProfileId ? this.creatorProfiles.get(v.creatorProfileId) || null : null;
+          return {
+            ...v,
+            creatorDisplayName: creatorProfile?.displayName || null,
+            creatorHandle: creatorProfile?.handle || null,
+            creatorAvatarUrl: creatorProfile?.avatarUrl || null,
+            externalCreatorHandle: v.externalCreatorHandle || v.externalMetrics?.creatorHandle || null,
+            externalCreatorDisplayName: v.externalCreatorDisplayName || v.externalMetrics?.creatorDisplayName || null,
+            externalCreatorAvatarUrl: v.externalCreatorAvatarUrl || v.externalMetrics?.creatorAvatarUrl || null
+          };
+        });
+      }
+      async queryModerationQueue(filters = {}) {
+        const validStatuses = ["PENDING", "APPROVED", "OBSERVED", "REJECTED", "HIDDEN"];
+        const allItems = Array.from(this.videoSubmissions.values());
+        const countsByStatus = {
+          ALL: allItems.length,
+          PENDING: 0,
+          APPROVED: 0,
+          OBSERVED: 0,
+          REJECTED: 0,
+          HIDDEN: 0
+        };
+        for (const item of allItems) {
+          countsByStatus[item.status] += 1;
+        }
+        const enriched = allItems.map((v) => {
+          const creatorProfile = v.creatorProfileId ? this.creatorProfiles.get(v.creatorProfileId) || null : null;
+          return {
+            ...v,
+            creatorDisplayName: creatorProfile?.displayName || null,
+            creatorHandle: creatorProfile?.handle || null,
+            creatorAvatarUrl: creatorProfile?.avatarUrl || null,
+            externalCreatorHandle: v.externalCreatorHandle || v.externalMetrics?.creatorHandle || null,
+            externalCreatorDisplayName: v.externalCreatorDisplayName || v.externalMetrics?.creatorDisplayName || null,
+            externalCreatorAvatarUrl: v.externalCreatorAvatarUrl || v.externalMetrics?.creatorAvatarUrl || null
+          };
+        });
+        const filtered = enriched.filter((v) => {
+          if (filters.status && filters.status !== "ALL" && validStatuses.includes(filters.status)) {
+            if (v.status !== filters.status) return false;
+          }
+          if (filters.platform && filters.platform !== "ALL") {
+            if (v.platform.toLowerCase() !== filters.platform.trim().toLowerCase()) return false;
+          }
+          if (filters.localityId && filters.localityId !== "ALL") {
+            if ((v.localityId || "").toLowerCase() !== filters.localityId.trim().toLowerCase()) return false;
+          }
+          if (filters.category && filters.category !== "ALL") {
+            if ((v.category || "").toLowerCase() !== filters.category.trim().toLowerCase()) return false;
+          }
+          if (filters.hasCreator === "linked" && !v.creatorProfileId) return false;
+          if (filters.hasCreator === "external" && v.creatorProfileId) return false;
+          if (filters.hasThumbnail === "with" && (!v.thumbnailUrl || !v.thumbnailUrl.trim())) return false;
+          if (filters.hasThumbnail === "without" && v.thumbnailUrl && v.thumbnailUrl.trim()) return false;
+          if (filters.q && filters.q.trim().length > 0) {
+            const q = filters.q.trim().toLowerCase();
+            const qNoAt = q.replace(/^@+/, "");
+            if (qNoAt.length > 0) {
+              const match = v.title.toLowerCase().includes(q) || (v.description || "").toLowerCase().includes(q) || v.id.toLowerCase().includes(q) || v.externalVideoId.toLowerCase().includes(q) || (v.creatorHandle || "").toLowerCase().includes(qNoAt) || (v.creatorDisplayName || "").toLowerCase().includes(q) || (v.externalCreatorHandle || "").toLowerCase().includes(qNoAt) || (v.externalCreatorDisplayName || "").toLowerCase().includes(q);
+              if (!match) return false;
+            }
+          }
+          return true;
+        });
+        filtered.sort((a, b) => {
+          const diff = new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime();
+          if (diff !== 0) return diff;
+          return b.id.localeCompare(a.id);
+        });
+        const page = Math.max(1, Math.floor(Number(filters.page) || 1));
+        const limit = Math.min(50, Math.max(1, Math.floor(Number(filters.limit) || 12)));
+        const total = filtered.length;
+        const totalPages = Math.max(1, Math.ceil(total / limit));
+        const offset = (page - 1) * limit;
+        return {
+          videos: filtered.slice(offset, offset + limit),
+          total,
+          page,
+          limit,
+          totalPages,
+          countsByStatus
+        };
       }
       async addModerationLog(log) {
         const id = `mod_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`;
@@ -48480,12 +48662,26 @@ var init_memoryCreatorsRepository = __esm({
       }
       async getPlacesForVideo(videoId) {
         const pIds = Array.from(this.videoPlaces.values()).filter((vp) => vp.videoId === videoId).sort((a, b) => (b.isPrimary ? 1 : 0) - (a.isPrimary ? 1 : 0)).map((vp) => vp.placeId);
-        return pIds.map((id) => INITIAL_PLACES.find((p) => p.id === id)).filter((p) => p !== void 0);
+        const placesMap = await getPlacesByIdsMap(pIds);
+        return pIds.map((id) => {
+          const place = placesMap.get(id);
+          return place ? toCatalogPlace(place) : void 0;
+        }).filter((p) => p !== void 0);
       }
       async getPlacesForVideos(videoIds) {
         const map = {};
+        if (!videoIds || videoIds.length === 0) return map;
         for (const id of videoIds) {
-          map[id] = await this.getPlacesForVideo(id);
+          map[id] = [];
+        }
+        const videoIdSet = new Set(videoIds);
+        const matchingLinks = Array.from(this.videoPlaces.values()).filter((vp) => videoIdSet.has(vp.videoId)).sort((a, b) => (b.isPrimary ? 1 : 0) - (a.isPrimary ? 1 : 0));
+        const placesMap = await getPlacesByIdsMap(matchingLinks.map((vp) => vp.placeId));
+        for (const vp of matchingLinks) {
+          const place = placesMap.get(vp.placeId);
+          if (place && map[vp.videoId]) {
+            map[vp.videoId].push(toCatalogPlace(place));
+          }
         }
         return map;
       }
@@ -48606,6 +48802,82 @@ var init_memoryCreatorsRepository = __esm({
       async listAllCreators() {
         return Array.from(this.creatorProfiles.values()).sort((a, b) => b.totalApprovedVideos - a.totalApprovedVideos);
       }
+      async queryAdminCreators(filters = {}) {
+        const all = Array.from(this.creatorProfiles.values());
+        const page = Math.max(1, Math.floor(Number(filters.page) || 1));
+        const limit = Math.min(100, Math.max(1, Math.floor(Number(filters.limit) || 12)));
+        const summary = {
+          total: all.length,
+          publicCount: all.filter((c) => c.isPublic).length,
+          hiddenCount: all.filter((c) => !c.isPublic).length,
+          verifiedCount: all.filter((c) => c.isVerified).length,
+          linkedUserCount: all.filter((c) => Boolean(c.userId)).length,
+          withApprovedVideosCount: all.filter((c) => c.totalApprovedVideos > 0).length,
+          withoutAvatarCount: all.filter((c) => !c.avatarUrl || !c.avatarUrl.trim()).length
+        };
+        let filtered = all;
+        const rawQ = filters.q?.trim().toLowerCase() || "";
+        const handleTerm = rawQ.replace(/^@+/, "");
+        if (rawQ && handleTerm) {
+          filtered = filtered.filter(
+            (c) => c.handle.toLowerCase().includes(handleTerm) || c.displayName.toLowerCase().includes(rawQ) || (c.bio ? c.bio.toLowerCase().includes(rawQ) : false)
+          );
+        }
+        if (filters.platform && filters.platform !== "ALL") {
+          filtered = filtered.filter((c) => c.primaryPlatform === filters.platform);
+        }
+        if (typeof filters.isVerified === "boolean") {
+          filtered = filtered.filter((c) => c.isVerified === filters.isVerified);
+        }
+        if (typeof filters.isPublic === "boolean") {
+          filtered = filtered.filter((c) => c.isPublic === filters.isPublic);
+        }
+        if (filters.hasAvatar === "with") {
+          filtered = filtered.filter((c) => Boolean(c.avatarUrl && c.avatarUrl.trim()));
+        } else if (filters.hasAvatar === "without") {
+          filtered = filtered.filter((c) => !c.avatarUrl || !c.avatarUrl.trim());
+        }
+        if (filters.hasUserLink === "linked") {
+          filtered = filtered.filter((c) => Boolean(c.userId));
+        } else if (filters.hasUserLink === "independent") {
+          filtered = filtered.filter((c) => !c.userId);
+        }
+        if (filters.hasApprovedVideos === "with") {
+          filtered = filtered.filter((c) => c.totalApprovedVideos > 0);
+        } else if (filters.hasApprovedVideos === "without") {
+          filtered = filtered.filter((c) => c.totalApprovedVideos === 0);
+        }
+        const sortBy = filters.sortBy || "totalApprovedVideos";
+        const dir = filters.sortOrder === "asc" ? 1 : -1;
+        filtered.sort((a, b) => {
+          let cmp = 0;
+          if (sortBy === "displayName") {
+            cmp = a.displayName.toLowerCase().localeCompare(b.displayName.toLowerCase(), "es");
+          } else if (sortBy === "createdAt") {
+            cmp = new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime();
+          } else if (sortBy === "updatedAt") {
+            cmp = new Date(a.updatedAt).getTime() - new Date(b.updatedAt).getTime();
+          } else {
+            cmp = a.totalApprovedVideos - b.totalApprovedVideos;
+          }
+          if (cmp !== 0) return cmp * dir;
+          const createdCmp = new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime();
+          if (createdCmp !== 0) return createdCmp;
+          return a.id.localeCompare(b.id);
+        });
+        const total = filtered.length;
+        const totalPages = Math.max(1, Math.ceil(total / limit));
+        const offset = (page - 1) * limit;
+        const creators = filtered.slice(offset, offset + limit).map((c) => ({ ...c }));
+        return {
+          creators,
+          total,
+          page,
+          limit,
+          totalPages,
+          summary
+        };
+      }
       async incrementInternalViews(videoId) {
         const sub = this.videoSubmissions.get(videoId);
         if (sub) {
@@ -48687,8 +48959,42 @@ var init_memoryCreatorsRepository = __esm({
   }
 });
 
+// src/server/repositories/interfaces.ts
+var CreatorAuditUnavailableError;
+var init_interfaces = __esm({
+  "src/server/repositories/interfaces.ts"() {
+    CreatorAuditUnavailableError = class extends Error {
+      constructor(message = "La tabla persistente de auditor\xEDa (creator_audit_logs) no est\xE1 disponible en PostgreSQL. Confirma la migraci\xF3n 0008_creator_audit_logs.sql en Neon.") {
+        super(message);
+        this.code = "AUDIT_TABLE_MISSING";
+        this.name = "CreatorAuditUnavailableError";
+      }
+    };
+  }
+});
+
 // src/server/repositories/postgresCreatorsRepository.ts
 import { Pool } from "pg";
+function toCatalogPlace2(place) {
+  const { createdBy: _createdBy, updatedBy: _updatedBy, ...rest } = place;
+  return rest;
+}
+function escapeLikePattern(value) {
+  return value.replace(/[\\%_]/g, "\\$&");
+}
+function normalizeModerationSearchQuery(raw) {
+  if (!raw) return null;
+  const textTerm = raw.trim().toLowerCase();
+  if (!textTerm) return null;
+  const handleTerm = textTerm.replace(/^@+/, "");
+  if (!handleTerm) return null;
+  return {
+    textTerm,
+    handleTerm,
+    textPattern: `%${escapeLikePattern(textTerm)}%`,
+    handlePattern: `%${escapeLikePattern(handleTerm)}%`
+  };
+}
 function serializeInternalNotes(action, changedFields, internalNotes) {
   const meta = {
     action,
@@ -48769,12 +49075,12 @@ function mapVideoSubmissionRow(row) {
 var AUDIT_META_PREFIX, AUDIT_META_SUFFIX, PostgresCreatorsRepository;
 var init_postgresCreatorsRepository = __esm({
   "src/server/repositories/postgresCreatorsRepository.ts"() {
-    init_initialPlaces();
+    init_interfaces();
+    init_placeRepository();
     AUDIT_META_PREFIX = "__AUDIT_META__:";
     AUDIT_META_SUFFIX = ":__AUDIT_END__";
     PostgresCreatorsRepository = class {
       constructor(connectionString) {
-        this.creatorAuditBuffer = [];
         this.pool = new Pool({
           connectionString,
           ssl: process.env.NODE_ENV === "production" ? { rejectUnauthorized: false } : void 0,
@@ -48798,6 +49104,20 @@ var init_postgresCreatorsRepository = __esm({
        */
       async close() {
         await this.pool.end();
+      }
+      async syncCreatorApprovedVideoCount(client, creatorProfileId) {
+        if (!creatorProfileId) return;
+        await client.query(
+          `UPDATE creator_profiles
+       SET total_approved_videos = (
+         SELECT COUNT(*) FILTER (WHERE status = 'APPROVED')::int
+         FROM video_submissions
+         WHERE creator_profile_id = $1
+       ),
+       updated_at = NOW()
+       WHERE id = $1`,
+          [creatorProfileId]
+        );
       }
       // --- IAuthRepository ---
       async findUserByEmail(email) {
@@ -48933,6 +49253,9 @@ var init_postgresCreatorsRepository = __esm({
            VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
               [logId, id, audit.adminUserId, audit.adminName, dbPrevStatus, audit.newStatus, audit.reason || null, encodedNotes]
             );
+          }
+          if (submission.creatorProfileId) {
+            await this.syncCreatorApprovedVideoCount(client, submission.creatorProfileId);
           }
           await client.query("COMMIT");
           return submission;
@@ -49081,8 +49404,23 @@ var init_postgresCreatorsRepository = __esm({
               [logId, id, audit.adminUserId, audit.adminName, dbPrevStatus, audit.newStatus, audit.reason || null, encodedNotes]
             );
           }
+          const updated = res.rows[0] ? mapVideoSubmissionRow(res.rows[0]) : null;
+          const statusChanged = data.status !== void 0 && data.status !== existing.status;
+          const creatorChanged = data.creatorProfileId !== void 0 && data.creatorProfileId !== existing.creatorProfileId;
+          if (updated && (statusChanged || creatorChanged)) {
+            const affectedCreatorIds = Array.from(
+              new Set(
+                [existing.creatorProfileId, updated.creatorProfileId].filter(
+                  (cpId) => Boolean(cpId)
+                )
+              )
+            ).sort();
+            for (const cpId of affectedCreatorIds) {
+              await this.syncCreatorApprovedVideoCount(client, cpId);
+            }
+          }
           await client.query("COMMIT");
-          return res.rows[0] ? mapVideoSubmissionRow(res.rows[0]) : null;
+          return updated;
         } catch (err) {
           await client.query("ROLLBACK");
           throw err;
@@ -49095,7 +49433,7 @@ var init_postgresCreatorsRepository = __esm({
         try {
           await client.query("BEGIN");
           const existingRes = await client.query(
-            `SELECT id, status FROM video_submissions WHERE id = $1 FOR UPDATE`,
+            `SELECT id, status, creator_profile_id as "creatorProfileId" FROM video_submissions WHERE id = $1 FOR UPDATE`,
             [id]
           );
           if (existingRes.rows.length === 0) {
@@ -49103,6 +49441,7 @@ var init_postgresCreatorsRepository = __esm({
             return null;
           }
           const prevStatus = existingRes.rows[0].status;
+          const creatorProfileId = existingRes.rows[0].creatorProfileId || null;
           const res = await client.query(
             `UPDATE video_submissions
          SET status = $1,
@@ -49135,13 +49474,16 @@ var init_postgresCreatorsRepository = __esm({
           }
           if (audit) {
             const logId = `mod_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`;
-            const encodedNotes = serializeInternalNotes(audit.action, audit.changedFields, audit.internalNotes || notes);
+            const encodedNotes = serializeInternalNotes(audit.action, audit.changedFields, audit.internalNotes || null);
             const dbPrevStatus = audit.previousStatus || prevStatus || "NONE";
             await client.query(
               `INSERT INTO video_moderation_logs (id, video_id, admin_user_id, admin_name, previous_status, new_status, reason, internal_notes)
            VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
               [logId, id, audit.adminUserId, audit.adminName, dbPrevStatus, audit.newStatus, audit.reason || null, encodedNotes]
             );
+          }
+          if (creatorProfileId && prevStatus !== status) {
+            await this.syncCreatorApprovedVideoCount(client, creatorProfileId);
           }
           await client.query("COMMIT");
           return res.rows[0] ? mapVideoSubmissionRow(res.rows[0]) : null;
@@ -49222,14 +49564,16 @@ var init_postgresCreatorsRepository = __esm({
        ORDER BY is_primary DESC`,
           [videoIds]
         );
+        const placeRows = placesRes.rows;
+        const placesMap = await getPlacesByIdsMap(placeRows.map((r) => r.placeId));
         const placesByVideoId = {};
-        for (const row of placesRes.rows) {
-          const place = INITIAL_PLACES.find((p) => p.id === row.placeId);
+        for (const row of placeRows) {
+          const place = placesMap.get(row.placeId);
           if (place) {
             if (!placesByVideoId[row.videoId]) {
               placesByVideoId[row.videoId] = [];
             }
-            placesByVideoId[row.videoId].push(place);
+            placesByVideoId[row.videoId].push(toCatalogPlace2(place));
           }
         }
         const videosWithPlaces = res.rows.map((v) => ({
@@ -49270,18 +49614,140 @@ var init_postgresCreatorsRepository = __esm({
       }
       async listModerationQueue(status = "PENDING") {
         const res = await this.pool.query(
-          `SELECT id, user_id as "userId", creator_profile_id as "creatorProfileId", platform, external_video_id as "externalVideoId",
-              video_url as "videoUrl", embed_url as "embedUrl", thumbnail_url as "thumbnailUrl", title, description,
-              content_type as "contentType", category, locality_id as "localityId", status, moderation_notes as "moderationNotes",
-              moderated_by as "moderatedBy", moderated_at as "moderatedAt", internal_views_count as "internalViewsCount",
-              internal_saves_count as "internalSavesCount", external_metrics as "externalMetrics",
-              created_at as "createdAt", updated_at as "updatedAt"
-       FROM video_submissions
-       WHERE status = $1
-       ORDER BY created_at ASC`,
+          `SELECT vs.id, vs.user_id as "userId", vs.creator_profile_id as "creatorProfileId", vs.platform,
+              vs.external_video_id as "externalVideoId", vs.video_url as "videoUrl", vs.embed_url as "embedUrl",
+              vs.thumbnail_url as "thumbnailUrl", vs.title, vs.description, vs.content_type as "contentType",
+              vs.category, vs.locality_id as "localityId", vs.status, vs.moderation_notes as "moderationNotes",
+              vs.moderated_by as "moderatedBy", vs.moderated_at as "moderatedAt",
+              vs.internal_views_count as "internalViewsCount", vs.internal_saves_count as "internalSavesCount",
+              vs.external_metrics as "externalMetrics", vs.created_at as "createdAt", vs.updated_at as "updatedAt",
+              cp.display_name as "creatorDisplayName",
+              cp.handle as "creatorHandle",
+              cp.avatar_url as "creatorAvatarUrl"
+       FROM video_submissions vs
+       LEFT JOIN creator_profiles cp ON cp.id = vs.creator_profile_id
+       WHERE vs.status = $1
+       ORDER BY vs.created_at ASC`,
           [status]
         );
         return res.rows.map(mapVideoSubmissionRow);
+      }
+      async queryModerationQueue(filters = {}) {
+        const validStatuses = ["PENDING", "APPROVED", "OBSERVED", "REJECTED", "HIDDEN"];
+        const page = Math.max(1, Math.floor(Number(filters.page) || 1));
+        const limit = Math.min(50, Math.max(1, Math.floor(Number(filters.limit) || 12)));
+        const offset = (page - 1) * limit;
+        const conditions = [];
+        const params = [];
+        if (filters.status && filters.status !== "ALL" && validStatuses.includes(filters.status)) {
+          params.push(filters.status);
+          conditions.push(`vs.status = $${params.length}`);
+        }
+        if (filters.platform && filters.platform !== "ALL") {
+          params.push(filters.platform.trim().toLowerCase());
+          conditions.push(`LOWER(vs.platform) = $${params.length}`);
+        }
+        if (filters.localityId && filters.localityId !== "ALL") {
+          params.push(filters.localityId.trim().toLowerCase());
+          conditions.push(`LOWER(COALESCE(vs.locality_id, '')) = $${params.length}`);
+        }
+        if (filters.category && filters.category !== "ALL") {
+          params.push(filters.category.trim().toLowerCase());
+          conditions.push(`LOWER(COALESCE(vs.category, '')) = $${params.length}`);
+        }
+        if (filters.hasCreator === "linked") {
+          conditions.push(`vs.creator_profile_id IS NOT NULL`);
+        } else if (filters.hasCreator === "external") {
+          conditions.push(`vs.creator_profile_id IS NULL`);
+        }
+        if (filters.hasThumbnail === "with") {
+          conditions.push(`vs.thumbnail_url IS NOT NULL AND BTRIM(vs.thumbnail_url) <> ''`);
+        } else if (filters.hasThumbnail === "without") {
+          conditions.push(`(vs.thumbnail_url IS NULL OR BTRIM(vs.thumbnail_url) = '')`);
+        }
+        const normalizedSearch = normalizeModerationSearchQuery(filters.q);
+        if (normalizedSearch) {
+          params.push(normalizedSearch.textPattern);
+          const qIdx = params.length;
+          params.push(normalizedSearch.handlePattern);
+          const qHandleIdx = params.length;
+          conditions.push(`(
+        LOWER(vs.title) LIKE $${qIdx} ESCAPE '\\'
+        OR LOWER(COALESCE(vs.description, '')) LIKE $${qIdx} ESCAPE '\\'
+        OR LOWER(vs.id) LIKE $${qIdx} ESCAPE '\\'
+        OR LOWER(vs.external_video_id) LIKE $${qIdx} ESCAPE '\\'
+        OR LOWER(COALESCE(cp.handle, '')) LIKE $${qHandleIdx} ESCAPE '\\'
+        OR LOWER(COALESCE(cp.display_name, '')) LIKE $${qIdx} ESCAPE '\\'
+        OR LOWER(COALESCE(vs.external_metrics->>'creatorHandle', '')) LIKE $${qHandleIdx} ESCAPE '\\'
+        OR LOWER(COALESCE(vs.external_metrics->>'creatorDisplayName', '')) LIKE $${qIdx} ESCAPE '\\'
+      )`);
+        }
+        const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(" AND ")}` : "";
+        const limitIdx = params.length + 1;
+        const offsetIdx = params.length + 2;
+        const sql = `
+      WITH counts AS (
+        SELECT
+          COUNT(*)::int AS "ALL",
+          COUNT(*) FILTER (WHERE status = 'PENDING')::int AS "PENDING",
+          COUNT(*) FILTER (WHERE status = 'APPROVED')::int AS "APPROVED",
+          COUNT(*) FILTER (WHERE status = 'OBSERVED')::int AS "OBSERVED",
+          COUNT(*) FILTER (WHERE status = 'REJECTED')::int AS "REJECTED",
+          COUNT(*) FILTER (WHERE status = 'HIDDEN')::int AS "HIDDEN"
+        FROM video_submissions
+      ),
+      filtered_ids AS (
+        SELECT vs.id
+        FROM video_submissions vs
+        LEFT JOIN creator_profiles cp ON cp.id = vs.creator_profile_id
+        ${whereClause}
+      ),
+      filtered_total AS (
+        SELECT COUNT(*)::int AS total FROM filtered_ids
+      ),
+      paged AS (
+        SELECT vs.id, vs.user_id as "userId", vs.creator_profile_id as "creatorProfileId", vs.platform,
+               vs.external_video_id as "externalVideoId", vs.video_url as "videoUrl", vs.embed_url as "embedUrl",
+               vs.thumbnail_url as "thumbnailUrl", vs.title, vs.description, vs.content_type as "contentType",
+               vs.category, vs.locality_id as "localityId", vs.status, vs.moderation_notes as "moderationNotes",
+               vs.moderated_by as "moderatedBy", vs.moderated_at as "moderatedAt",
+               vs.internal_views_count as "internalViewsCount", vs.internal_saves_count as "internalSavesCount",
+               vs.external_metrics as "externalMetrics", vs.created_at as "createdAt", vs.updated_at as "updatedAt",
+               cp.display_name as "creatorDisplayName",
+               cp.handle as "creatorHandle",
+               cp.avatar_url as "creatorAvatarUrl"
+        FROM video_submissions vs
+        INNER JOIN filtered_ids fi ON fi.id = vs.id
+        LEFT JOIN creator_profiles cp ON cp.id = vs.creator_profile_id
+        ORDER BY vs.created_at DESC, vs.id DESC
+        LIMIT $${limitIdx} OFFSET $${offsetIdx}
+      )
+      SELECT
+        (SELECT row_to_json(counts) FROM counts) AS "countsByStatus",
+        (SELECT total FROM filtered_total) AS "total",
+        COALESCE((SELECT json_agg(p ORDER BY p."createdAt" DESC, p.id DESC) FROM paged p), '[]'::json) AS "videos"
+    `;
+        const res = await this.pool.query(sql, [...params, limit, offset]);
+        const row = res.rows[0] || {};
+        const total = Number(row.total) || 0;
+        const rawCounts = row.countsByStatus || {};
+        const countsByStatus = {
+          ALL: Number(rawCounts.ALL) || 0,
+          PENDING: Number(rawCounts.PENDING) || 0,
+          APPROVED: Number(rawCounts.APPROVED) || 0,
+          OBSERVED: Number(rawCounts.OBSERVED) || 0,
+          REJECTED: Number(rawCounts.REJECTED) || 0,
+          HIDDEN: Number(rawCounts.HIDDEN) || 0
+        };
+        const rawVideos = Array.isArray(row.videos) ? row.videos : [];
+        return {
+          videos: rawVideos.map(mapVideoSubmissionRow),
+          total,
+          page,
+          limit,
+          totalPages: Math.max(1, Math.ceil(total / limit)),
+          countsByStatus
+        };
       }
       async addModerationLog(log) {
         const id = `mod_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`;
@@ -49375,9 +49841,11 @@ var init_postgresCreatorsRepository = __esm({
               now
             ]
           );
-        } catch {
-          this.creatorAuditBuffer.unshift(record);
-          if (this.creatorAuditBuffer.length > 500) this.creatorAuditBuffer.pop();
+        } catch (err) {
+          if (err?.code === "42P01") {
+            throw new CreatorAuditUnavailableError();
+          }
+          throw err;
         }
         return record;
       }
@@ -49418,12 +49886,11 @@ var init_postgresCreatorsRepository = __esm({
               createdAt: r.createdAt ? new Date(r.createdAt).toISOString() : (/* @__PURE__ */ new Date()).toISOString()
             };
           });
-        } catch {
-          let filtered = this.creatorAuditBuffer;
-          if (creatorId && creatorId !== "all") {
-            filtered = filtered.filter((l) => l.creatorId === creatorId);
+        } catch (err) {
+          if (err?.code === "42P01") {
+            throw new CreatorAuditUnavailableError();
           }
-          return filtered.slice(0, limit);
+          throw err;
         }
       }
       async associatePlaces(videoId, placeIds, primaryPlaceId) {
@@ -49460,7 +49927,11 @@ var init_postgresCreatorsRepository = __esm({
           [videoId]
         );
         const placeIds = res.rows.map((r) => r.placeId);
-        return placeIds.map((id) => INITIAL_PLACES.find((p) => p.id === id)).filter((p) => p !== void 0);
+        const placesMap = await getPlacesByIdsMap(placeIds);
+        return placeIds.map((id) => {
+          const place = placesMap.get(id);
+          return place ? toCatalogPlace2(place) : void 0;
+        }).filter((p) => p !== void 0);
       }
       async getPlacesForVideos(videoIds) {
         const map = {};
@@ -49472,10 +49943,11 @@ var init_postgresCreatorsRepository = __esm({
           `SELECT video_id as "videoId", place_id as "placeId" FROM video_places WHERE video_id = ANY($1::text[]) ORDER BY is_primary DESC, created_at ASC`,
           [videoIds]
         );
+        const placesMap = await getPlacesByIdsMap(res.rows.map((r) => r.placeId));
         for (const r of res.rows) {
-          const place = INITIAL_PLACES.find((p) => p.id === r.placeId);
+          const place = placesMap.get(r.placeId);
           if (place && map[r.videoId]) {
-            map[r.videoId].push(place);
+            map[r.videoId].push(toCatalogPlace2(place));
           }
         }
         return map;
@@ -49728,6 +50200,106 @@ var init_postgresCreatorsRepository = __esm({
         );
         return res.rows;
       }
+      async queryAdminCreators(filters = {}) {
+        const page = Math.max(1, Math.floor(Number(filters.page) || 1));
+        const limit = Math.min(100, Math.max(1, Math.floor(Number(filters.limit) || 12)));
+        const offset = (page - 1) * limit;
+        const conditions = [];
+        const params = [];
+        const normalizedSearch = normalizeModerationSearchQuery(filters.q);
+        if (normalizedSearch) {
+          params.push(normalizedSearch.textPattern, normalizedSearch.handlePattern);
+          const textIdx = params.length - 1;
+          const handleIdx = params.length;
+          conditions.push(
+            `(LOWER(handle) LIKE $${handleIdx} ESCAPE '\\' OR LOWER(display_name) LIKE $${textIdx} ESCAPE '\\' OR LOWER(COALESCE(bio, '')) LIKE $${textIdx} ESCAPE '\\')`
+          );
+        }
+        if (filters.platform && filters.platform !== "ALL") {
+          params.push(filters.platform);
+          conditions.push(`primary_platform = $${params.length}`);
+        }
+        if (typeof filters.isVerified === "boolean") {
+          params.push(filters.isVerified);
+          conditions.push(`is_verified = $${params.length}`);
+        }
+        if (typeof filters.isPublic === "boolean") {
+          params.push(filters.isPublic);
+          conditions.push(`is_public = $${params.length}`);
+        }
+        if (filters.hasAvatar === "with") {
+          conditions.push(`NULLIF(BTRIM(COALESCE(avatar_url, '')), '') IS NOT NULL`);
+        } else if (filters.hasAvatar === "without") {
+          conditions.push(`NULLIF(BTRIM(COALESCE(avatar_url, '')), '') IS NULL`);
+        }
+        if (filters.hasUserLink === "linked") {
+          conditions.push(`user_id IS NOT NULL`);
+        } else if (filters.hasUserLink === "independent") {
+          conditions.push(`user_id IS NULL`);
+        }
+        if (filters.hasApprovedVideos === "with") {
+          conditions.push(`total_approved_videos > 0`);
+        } else if (filters.hasApprovedVideos === "without") {
+          conditions.push(`total_approved_videos = 0`);
+        }
+        const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(" AND ")}` : "";
+        const sortColumnMap = {
+          displayName: "LOWER(display_name)",
+          createdAt: "created_at",
+          updatedAt: "updated_at",
+          totalApprovedVideos: "total_approved_videos"
+        };
+        const sortBy = filters.sortBy && filters.sortBy in sortColumnMap ? filters.sortBy : "totalApprovedVideos";
+        const sortOrder = filters.sortOrder === "asc" ? "ASC" : "DESC";
+        const orderByClause = `ORDER BY ${sortColumnMap[sortBy]} ${sortOrder}, created_at DESC, id ASC`;
+        const summaryRes = await this.pool.query(
+          `SELECT COUNT(*)::int as total,
+              COUNT(*) FILTER (WHERE is_public = TRUE)::int as "publicCount",
+              COUNT(*) FILTER (WHERE is_public = FALSE)::int as "hiddenCount",
+              COUNT(*) FILTER (WHERE is_verified = TRUE)::int as "verifiedCount",
+              COUNT(*) FILTER (WHERE user_id IS NOT NULL)::int as "linkedUserCount",
+              COUNT(*) FILTER (WHERE total_approved_videos > 0)::int as "withApprovedVideosCount",
+              COUNT(*) FILTER (WHERE NULLIF(BTRIM(COALESCE(avatar_url, '')), '') IS NULL)::int as "withoutAvatarCount"
+       FROM creator_profiles`
+        );
+        const countRes = await this.pool.query(
+          `SELECT COUNT(*)::int as total FROM creator_profiles ${whereClause}`,
+          params
+        );
+        const total = Number(countRes.rows[0]?.total || 0);
+        const totalPages = Math.max(1, Math.ceil(total / limit));
+        const dataParams = [...params, limit, offset];
+        const limitIdx = dataParams.length - 1;
+        const offsetIdx = dataParams.length;
+        const dataRes = await this.pool.query(
+          `SELECT id, user_id as "userId", handle, display_name as "displayName", bio, avatar_url as "avatarUrl",
+              primary_platform as "primaryPlatform", tiktok_url as "tiktokUrl", instagram_url as "instagramUrl",
+              youtube_url as "youtubeUrl", is_public as "isPublic", is_verified as "isVerified",
+              total_approved_videos as "totalApprovedVideos", created_at as "createdAt", updated_at as "updatedAt"
+       FROM creator_profiles
+       ${whereClause}
+       ${orderByClause}
+       LIMIT $${limitIdx} OFFSET $${offsetIdx}`,
+          dataParams
+        );
+        const summaryRow = summaryRes.rows[0] || {};
+        return {
+          creators: dataRes.rows,
+          total,
+          page,
+          limit,
+          totalPages,
+          summary: {
+            total: Number(summaryRow.total || 0),
+            publicCount: Number(summaryRow.publicCount || 0),
+            hiddenCount: Number(summaryRow.hiddenCount || 0),
+            verifiedCount: Number(summaryRow.verifiedCount || 0),
+            linkedUserCount: Number(summaryRow.linkedUserCount || 0),
+            withApprovedVideosCount: Number(summaryRow.withApprovedVideosCount || 0),
+            withoutAvatarCount: Number(summaryRow.withoutAvatarCount || 0)
+          }
+        };
+      }
       async incrementInternalViews(videoId) {
         await this.pool.query(
           `UPDATE video_submissions SET internal_views_count = internal_views_count + 1 WHERE id = $1`,
@@ -49815,14 +50387,16 @@ var init_postgresCreatorsRepository = __esm({
        ORDER BY is_primary DESC`,
           [videoIds]
         );
+        const placeRows = placesRes.rows;
+        const placesMap = await getPlacesByIdsMap(placeRows.map((r) => r.placeId));
         const placesByVideoId = {};
-        for (const row of placesRes.rows) {
-          const place = INITIAL_PLACES.find((p) => p.id === row.placeId);
+        for (const row of placeRows) {
+          const place = placesMap.get(row.placeId);
           if (place) {
             if (!placesByVideoId[row.videoId]) {
               placesByVideoId[row.videoId] = [];
             }
-            placesByVideoId[row.videoId].push(place);
+            placesByVideoId[row.videoId].push(toCatalogPlace2(place));
           }
         }
         return res.rows.map((row) => ({
@@ -50334,6 +50908,71 @@ var init_postgresPlaceRepository = __esm({
         }));
         return this.mapRowToPlace(row, images, sources, hours);
       }
+      async getPlacesByIds(ids) {
+        const uniqueIds = Array.from(new Set(ids.map((id) => id.trim()).filter(Boolean)));
+        if (uniqueIds.length === 0) return [];
+        const dataRes = await this.pool.query("SELECT * FROM places WHERE id = ANY($1::text[])", [uniqueIds]);
+        if (dataRes.rows.length === 0) return [];
+        const foundIds = dataRes.rows.map((row) => row.id);
+        const [imgRes, sourceRes, hoursRes] = await Promise.all([
+          this.pool.query(
+            "SELECT * FROM place_images WHERE place_id = ANY($1::text[]) ORDER BY order_index ASC",
+            [foundIds]
+          ),
+          this.pool.query(
+            "SELECT * FROM place_sources WHERE place_id = ANY($1::text[]) ORDER BY created_at ASC",
+            [foundIds]
+          ),
+          this.pool.query(
+            "SELECT * FROM place_opening_hours WHERE place_id = ANY($1::text[]) ORDER BY day_of_week ASC",
+            [foundIds]
+          )
+        ]);
+        const imagesByPlaceId = /* @__PURE__ */ new Map();
+        const sourcesByPlaceId = /* @__PURE__ */ new Map();
+        const hoursByPlaceId = /* @__PURE__ */ new Map();
+        for (const img of imgRes.rows) {
+          const list = imagesByPlaceId.get(img.place_id) || [];
+          list.push({
+            id: img.id,
+            url: img.url,
+            caption: img.caption || void 0,
+            author: img.author || void 0,
+            license: img.license || void 0,
+            isCover: Boolean(img.is_cover)
+          });
+          imagesByPlaceId.set(img.place_id, list);
+        }
+        for (const source of sourceRes.rows) {
+          const list = sourcesByPlaceId.get(source.place_id) || [];
+          list.push({
+            placeId: source.place_id,
+            sourceId: source.source_id,
+            externalId: source.external_id,
+            rawDataRef: source.raw_data_ref || void 0,
+            lastSyncedAt: source.last_synced_at ? new Date(source.last_synced_at).toISOString() : (/* @__PURE__ */ new Date()).toISOString()
+          });
+          sourcesByPlaceId.set(source.place_id, list);
+        }
+        for (const hour of hoursRes.rows) {
+          const list = hoursByPlaceId.get(hour.place_id) || [];
+          list.push({
+            dayOfWeek: hour.day_of_week,
+            openTime: hour.open_time,
+            closeTime: hour.close_time,
+            isClosed: Boolean(hour.is_closed)
+          });
+          hoursByPlaceId.set(hour.place_id, list);
+        }
+        return dataRes.rows.map(
+          (row) => this.mapRowToPlace(
+            row,
+            imagesByPlaceId.get(row.id) || [],
+            sourcesByPlaceId.get(row.id) || [],
+            hoursByPlaceId.get(row.id) || []
+          )
+        );
+      }
       async getPlaceBySlug(slug) {
         return this.getPlaceBySlugAsync(slug);
       }
@@ -50405,7 +51044,7 @@ var init_postgresPlaceRepository = __esm({
               data.status || "PUBLISHED",
               data.verification?.verificationLevel || "partner_verified",
               Boolean(data.verification?.isVerified ?? true),
-              data.verification?.verifiedBy || adminName,
+              data.verification?.verifiedBy && data.verification.verifiedBy.startsWith("user_") ? data.verification.verifiedBy : adminUserId.startsWith("user_") ? adminUserId : null,
               data.verification?.verifiedAt || (/* @__PURE__ */ new Date()).toISOString(),
               data.verification?.notes || null,
               adminUserId.startsWith("user_") ? adminUserId : null,
@@ -50562,24 +51201,80 @@ var init_postgresPlaceRepository = __esm({
             ]
           );
           if (data.images !== void 0) {
-            await client.query("DELETE FROM place_images WHERE place_id = $1", [id]);
+            const existingImagesRes = await client.query(
+              "SELECT id, url, caption, author, license, is_cover, order_index FROM place_images WHERE place_id = $1",
+              [id]
+            );
+            const existingById = /* @__PURE__ */ new Map();
+            for (const row of existingImagesRes.rows) {
+              existingById.set(row.id, row);
+            }
             const images = Array.isArray(data.images) ? data.images : [];
+            const keptIds = [];
+            const usedIdsInPayload = /* @__PURE__ */ new Set();
             for (let i = 0; i < images.length; i++) {
               const image = images[i];
+              const candidateId = typeof image.id === "string" ? image.id.trim() : "";
+              const matchingExisting = candidateId && !usedIdsInPayload.has(candidateId) ? existingById.get(candidateId) : void 0;
+              if (matchingExisting) {
+                usedIdsInPayload.add(matchingExisting.id);
+                keptIds.push(matchingExisting.id);
+                await client.query(
+                  `UPDATE place_images
+               SET url = $1,
+                   caption = $2,
+                   author = $3,
+                   license = $4,
+                   is_cover = $5,
+                   order_index = $6
+               WHERE id = $7 AND place_id = $8`,
+                  [
+                    image.url,
+                    image.caption !== void 0 ? image.caption || null : matchingExisting.caption,
+                    image.author !== void 0 ? image.author || null : matchingExisting.author,
+                    image.license !== void 0 ? image.license || null : matchingExisting.license,
+                    Boolean(image.isCover),
+                    i,
+                    matchingExisting.id,
+                    id
+                  ]
+                );
+              } else {
+                let newId = candidateId && !usedIdsInPayload.has(candidateId) ? candidateId : `img_${id}_${Date.now()}_${i}_${crypto2.randomBytes(3).toString("hex")}`;
+                if (candidateId) {
+                  const collisionCheck = await client.query(
+                    "SELECT place_id FROM place_images WHERE id = $1",
+                    [newId]
+                  );
+                  if (collisionCheck.rows.length > 0) {
+                    newId = `img_${id}_${Date.now()}_${i}_${crypto2.randomBytes(3).toString("hex")}`;
+                  }
+                }
+                usedIdsInPayload.add(newId);
+                keptIds.push(newId);
+                await client.query(
+                  `INSERT INTO place_images (
+                id, place_id, url, caption, author, license, is_cover, order_index, created_at
+              ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, NOW())`,
+                  [
+                    newId,
+                    id,
+                    image.url,
+                    image.caption || null,
+                    image.author || null,
+                    image.license || null,
+                    Boolean(image.isCover),
+                    i
+                  ]
+                );
+              }
+            }
+            if (keptIds.length === 0) {
+              await client.query("DELETE FROM place_images WHERE place_id = $1", [id]);
+            } else {
               await client.query(
-                `INSERT INTO place_images (
-              id, place_id, url, caption, author, license, is_cover, order_index, created_at
-            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, NOW())`,
-                [
-                  image.id || `img_${id}_${i}_${crypto2.randomBytes(3).toString("hex")}`,
-                  id,
-                  image.url,
-                  image.caption || null,
-                  image.author || null,
-                  image.license || null,
-                  Boolean(image.isCover),
-                  i
-                ]
+                "DELETE FROM place_images WHERE place_id = $1 AND NOT (id = ANY($2::text[]))",
+                [id, keptIds]
               );
             }
           }
@@ -51072,7 +51767,7 @@ var init_postgresPlaceRepository = __esm({
         COALESCE(hrs.hours_json, '[]') as hours_json
       FROM places p
       LEFT JOIN LATERAL (
-        SELECT json_agg(to_jsonb(img) ORDER BY img.id) as images_json
+        SELECT json_agg(to_jsonb(img) ORDER BY img.order_index ASC, img.id ASC) as images_json
         FROM place_images img
         WHERE img.place_id = p.id
       ) img ON TRUE
@@ -51128,6 +51823,19 @@ var init_postgresPlaceRepository = __esm({
           return this.mapRowToPlace(row, images, sources, hours);
         }).filter((p) => isWithinLaLibertad(p.coordinates));
         return { places, total };
+      }
+      async isImageUrlInUse(urlOrKey) {
+        const needle = urlOrKey.trim();
+        if (!needle) return false;
+        const isScopedKey = needle.startsWith("places/");
+        const res = isScopedKey ? await this.pool.query(
+          "SELECT 1 FROM place_images WHERE url = $1 OR RIGHT(url, LENGTH($2)) = $2 LIMIT 1",
+          [needle, `/${needle}`]
+        ) : await this.pool.query(
+          "SELECT 1 FROM place_images WHERE url = $1 LIMIT 1",
+          [needle]
+        );
+        return res.rows.length > 0;
       }
     };
   }
@@ -52534,6 +53242,22 @@ var safeUrlSchema = z2.string().trim().min(1, "La URL no puede estar vac\xEDa").
     message: "Debe ser una URL v\xE1lida (HTTP/HTTPS) o una ruta de subida (/uploads/...)"
   }
 );
+var safeThumbnailUrlSchema = z2.string().trim().min(1, "La URL de la miniatura no puede estar vac\xEDa").max(1500, "La URL de la miniatura no puede exceder 1500 caracteres").refine(
+  (u) => {
+    if (u.startsWith("/uploads/")) {
+      return !u.includes("..") && /^\/uploads\/[a-zA-Z0-9_\-\.\/]+$/.test(u);
+    }
+    try {
+      const parsed = new URL(u);
+      return parsed.protocol === "https:" || parsed.protocol === "http:";
+    } catch {
+      return false;
+    }
+  },
+  {
+    message: "La miniatura debe ser una URL externa v\xE1lida (HTTP/HTTPS) o una ruta local permitida"
+  }
+);
 var optionalUrlOrEmptySchema = safeUrlSchema.or(z2.literal("")).optional().nullable();
 var RegisterUserSchema = z2.object({
   email: z2.string().trim().toLowerCase().max(255, "El correo electr\xF3nico no puede exceder 255 caracteres").email("El correo electr\xF3nico no es v\xE1lido"),
@@ -52585,7 +53309,7 @@ var SubmitVideoSchema = z2.object({
   localityId: z2.string().trim().toLowerCase().optional().nullable().refine((locId) => !locId || validLocalityIds.has(locId), {
     message: "La localidad especificada debe pertenecer a la regi\xF3n La Libertad"
   }),
-  thumbnailUrl: safeUrlSchema.optional().nullable(),
+  thumbnailUrl: safeThumbnailUrlSchema.optional().nullable(),
   placeIds: z2.array(z2.string().trim().max(100)).max(10, "No puedes vincular m\xE1s de 10 lugares por video").default([]),
   primaryPlaceId: z2.string().trim().max(100).optional().nullable()
 }).refine(
@@ -52601,10 +53325,18 @@ var SubmitVideoSchema = z2.object({
   }
 );
 var ModerationActionSchema = z2.object({
-  action: z2.enum(["APPROVE", "REJECT", "OBSERVE", "HIDE"]),
+  action: z2.enum(["APPROVE", "REJECT", "OBSERVE", "HIDE", "RESTORE"]),
   reason: z2.string().trim().max(500, "El motivo no puede exceder 500 caracteres").optional().nullable(),
   internalNotes: z2.string().trim().max(500, "Las notas internas no pueden exceder 500 caracteres").optional().nullable(),
   verifiedPlaceIds: z2.array(z2.string().trim().max(100)).max(10, "No puedes vincular m\xE1s de 10 lugares verificados").optional()
+}).superRefine((data, ctx) => {
+  if ((data.action === "OBSERVE" || data.action === "REJECT" || data.action === "HIDE") && (!data.reason || data.reason.trim().length < 3)) {
+    ctx.addIssue({
+      code: z2.ZodIssueCode.custom,
+      path: ["reason"],
+      message: "Debes indicar un motivo claro (m\xEDnimo 3 caracteres) para esta acci\xF3n de moderaci\xF3n."
+    });
+  }
 });
 var AdminCreateVideoSchema = z2.object({
   videoUrl: z2.string().trim().url("La URL del video debe ser un enlace v\xE1lido").refine((url) => parseAndValidateVideoUrl(url).isValid, {
@@ -52617,7 +53349,7 @@ var AdminCreateVideoSchema = z2.object({
   localityId: z2.string().trim().toLowerCase().optional().nullable().refine((locId) => !locId || validLocalityIds.has(locId), {
     message: "La localidad especificada debe pertenecer a la regi\xF3n La Libertad"
   }),
-  thumbnailUrl: safeUrlSchema.optional().nullable(),
+  thumbnailUrl: safeThumbnailUrlSchema.optional().nullable(),
   creatorProfileId: z2.string().trim().optional().nullable(),
   placeIds: z2.array(z2.string().trim().max(100)).max(10, "No puedes vincular m\xE1s de 10 lugares por video").default([]),
   primaryPlaceId: z2.string().trim().max(100).optional().nullable(),
@@ -52645,7 +53377,7 @@ var AdminUpdateVideoSchema = z2.object({
   localityId: z2.string().trim().toLowerCase().optional().nullable().refine((locId) => !locId || validLocalityIds.has(locId), {
     message: "La localidad especificada debe pertenecer a la regi\xF3n La Libertad"
   }),
-  thumbnailUrl: safeUrlSchema.optional().nullable(),
+  thumbnailUrl: safeThumbnailUrlSchema.optional().nullable(),
   creatorProfileId: z2.string().trim().optional().nullable(),
   placeIds: z2.array(z2.string().trim().max(100)).max(10, "No puedes vincular m\xE1s de 10 lugares por video").optional(),
   primaryPlaceId: z2.string().trim().max(100).optional().nullable(),
@@ -52666,7 +53398,7 @@ var AdminUpdateVideoSchema = z2.object({
   }
 );
 var AdminCreateCreatorSchema = z2.object({
-  userId: z2.string().trim().optional(),
+  userId: z2.string().trim().optional().nullable(),
   handle: z2.string().trim().toLowerCase().regex(/^[a-z0-9_]{3,30}$/, "El handle solo puede contener min\xFAsculas, n\xFAmeros y guiones bajos (3-30 caracteres)"),
   displayName: z2.string().trim().min(2, "El nombre debe tener al menos 2 caracteres").max(60, "El nombre no puede exceder 60 caracteres"),
   bio: z2.string().trim().max(300).optional().nullable(),
@@ -53073,6 +53805,12 @@ var itineraryRateLimiter = createRateLimiter({
   message: "L\xEDmite de creaci\xF3n de itinerarios alcanzado. Espera unos minutos.",
   keyGenerator: (req) => req.user?.userId || req.ip || "anon_itinerary"
 });
+var oembedRateLimiter = createRateLimiter({
+  windowMs: 60 * 1e3,
+  maxRequests: 25,
+  message: "L\xEDmite de solicitudes de previsualizaci\xF3n alcanzado. Espera un momento.",
+  keyGenerator: (req) => req.user?.userId || req.ip || "anon_oembed"
+});
 var AI_FREE_CREDITS_CAP = 10;
 var AI_CREDITS_WINDOW_MS = 24 * 60 * 60 * 1e3;
 var AI_CREDITS_MAX_KEYS = 1e4;
@@ -53344,7 +54082,7 @@ authRouter.get("/me", requireAuth, async (req, res) => {
 // src/server/creatorsRoutes.ts
 import { Router as Router2 } from "express";
 init_repositories();
-init_initialPlaces();
+init_placeRepository();
 
 // src/server/oembedService.ts
 var previewCache = /* @__PURE__ */ new Map();
@@ -53368,6 +54106,29 @@ function setCache(key, result) {
     result,
     expiresAt: Date.now() + CACHE_TTL_MS
   });
+}
+function cleanOptionalText(value) {
+  if (typeof value !== "string") return void 0;
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : void 0;
+}
+function sanitizeExternalImageUrl(raw) {
+  if (typeof raw !== "string") return void 0;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > 1500) return void 0;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== "https:") return void 0;
+    if (isPrivateOrIpHost(parsed.hostname)) return void 0;
+    return parsed.toString();
+  } catch {
+    return void 0;
+  }
+}
+function extractHandleFromUrl(rawUrl) {
+  if (typeof rawUrl !== "string") return void 0;
+  const match = rawUrl.match(/\/@([a-zA-Z0-9_.-]+)/);
+  return match?.[1] ? match[1].replace(/^@+/, "").trim() : void 0;
 }
 function isAllowedDomain(hostname) {
   const normalized = hostname.toLowerCase().replace(/^www\./, "");
@@ -53473,6 +54234,18 @@ async function getVideoPreview(rawUrl) {
   const cacheKey = canonicalUrl;
   const cached = getCached(cacheKey);
   if (cached) {
+    if (cached.data?.metadata) {
+      return {
+        ...cached,
+        data: {
+          ...cached.data,
+          metadata: {
+            ...cached.data.metadata,
+            fromCache: true
+          }
+        }
+      };
+    }
     return cached;
   }
   let result;
@@ -53506,7 +54279,8 @@ async function getVideoPreview(rawUrl) {
       };
     }
   }
-  if (result.state !== "provider_error") {
+  const shouldCache = result.state === "unavailable" || result.state === "ready" && result.data?.metadata?.oembedAvailable !== false;
+  if (shouldCache) {
     setCache(cacheKey, result);
   }
   return result;
@@ -53517,6 +54291,10 @@ async function resolveYouTubePreview(videoId, canonicalUrl, authorHandle) {
   try {
     const oembedUrl = `https://www.youtube.com/oembed?url=https://www.youtube.com/watch?v=${videoId}&format=json`;
     const data = await fetchSafeJson(oembedUrl, 4e3);
+    const title = cleanOptionalText(data?.title);
+    const authorName = cleanOptionalText(data?.author_name);
+    const resolvedHandle = extractHandleFromUrl(data?.author_url) || authorHandle?.replace(/^@+/, "").trim() || void 0;
+    const thumbnailUrl = sanitizeExternalImageUrl(data?.thumbnail_url) || defaultThumbnail;
     return {
       success: true,
       state: "ready",
@@ -53525,13 +54303,22 @@ async function resolveYouTubePreview(videoId, canonicalUrl, authorHandle) {
         videoId,
         canonicalUrl,
         embedUrl,
-        title: data?.title || "Video de YouTube",
-        authorName: data?.author_name || authorHandle || "Canal de YouTube",
-        authorUrl: data?.author_url || (authorHandle ? `https://www.youtube.com/@${authorHandle}` : void 0),
-        thumbnailUrl: data?.thumbnail_url || defaultThumbnail,
+        title: title || "Video de YouTube",
+        authorName: authorName || resolvedHandle || "Canal de YouTube",
+        authorHandle: resolvedHandle,
+        authorUrl: cleanOptionalText(data?.author_url) || (resolvedHandle ? `https://www.youtube.com/@${resolvedHandle}` : void 0),
+        thumbnailUrl,
         providerName: "YouTube",
         width: typeof data?.width === "number" ? data.width : 480,
-        height: typeof data?.height === "number" ? data.height : 270
+        height: typeof data?.height === "number" ? data.height : 270,
+        metadata: {
+          oembedAvailable: true,
+          fromCache: false,
+          hasThumbnail: Boolean(thumbnailUrl),
+          hasTitle: Boolean(title),
+          hasAuthorName: Boolean(authorName),
+          hasAuthorHandle: Boolean(resolvedHandle)
+        }
       }
     };
   } catch (err) {
@@ -53542,6 +54329,7 @@ async function resolveYouTubePreview(videoId, canonicalUrl, authorHandle) {
         message: "No se pudo generar la vista previa. El enlace original puede registrarse igualmente."
       };
     }
+    const cleanHandle = authorHandle?.replace(/^@+/, "").trim() || void 0;
     return {
       success: true,
       state: "ready",
@@ -53551,69 +54339,111 @@ async function resolveYouTubePreview(videoId, canonicalUrl, authorHandle) {
         canonicalUrl,
         embedUrl,
         title: "Video de YouTube",
-        authorName: authorHandle ? `@${authorHandle}` : "YouTube",
+        authorName: cleanHandle ? `@${cleanHandle}` : "YouTube",
+        authorHandle: cleanHandle,
         thumbnailUrl: defaultThumbnail,
         providerName: "YouTube",
         width: 480,
-        height: 270
+        height: 270,
+        metadata: {
+          oembedAvailable: false,
+          fromCache: false,
+          hasThumbnail: true,
+          hasTitle: false,
+          hasAuthorName: false,
+          hasAuthorHandle: Boolean(cleanHandle),
+          warning: "YouTube no respondi\xF3 temporalmente; se prepar\xF3 el reproductor y la miniatura est\xE1ndar."
+        }
       }
     };
   }
 }
 async function resolveTikTokPreview(videoId, canonicalUrl, authorHandle) {
-  const embedUrl = `https://www.tiktok.com/player/v1/${videoId}?music_info=1&description=1&autoplay=0`;
+  const cleanParamHandle = authorHandle?.replace(/^@+/, "").trim() || void 0;
+  const numericFallbackId = /^\d{15,25}$/.test(videoId) ? videoId : null;
+  const buildEmbedUrl = (id) => `https://www.tiktok.com/player/v1/${id}?music_info=1&description=1&autoplay=0`;
   try {
     const oembedEndpoint = `https://www.tiktok.com/oembed?url=${encodeURIComponent(canonicalUrl)}`;
     const data = await fetchSafeJson(oembedEndpoint, 4500);
-    const safeTitle = data?.title || "Video tur\xEDstico en TikTok";
-    const safeAuthor = data?.author_name || (authorHandle ? `@${authorHandle}` : "Creador de TikTok");
-    const safeThumbnail = data?.thumbnail_url || void 0;
+    const resolvedIdRaw = cleanOptionalText(data?.embed_product_id);
+    const resolvedVideoId = resolvedIdRaw && /^\d{15,25}$/.test(resolvedIdRaw) ? resolvedIdRaw : videoId;
+    const safeTitle = cleanOptionalText(data?.title);
+    const safeAuthorName = cleanOptionalText(data?.author_name);
+    const safeAuthorHandle = cleanOptionalText(data?.author_unique_id)?.replace(/^@+/, "") || extractHandleFromUrl(data?.author_url) || cleanParamHandle;
+    const safeAuthorUrl = cleanOptionalText(data?.author_url) || (safeAuthorHandle ? `https://www.tiktok.com/@${safeAuthorHandle}` : void 0);
+    const safeThumbnail = sanitizeExternalImageUrl(data?.thumbnail_url);
+    const missingParts = [];
+    if (!safeThumbnail) missingParts.push("miniatura");
+    if (!safeTitle) missingParts.push("descripci\xF3n");
+    if (!safeAuthorName && !safeAuthorHandle) missingParts.push("autor");
     return {
       success: true,
       state: "ready",
       data: {
         platform: "tiktok",
-        videoId: data?.embed_product_id || videoId,
+        videoId: resolvedVideoId,
         canonicalUrl,
-        embedUrl,
+        embedUrl: buildEmbedUrl(resolvedVideoId),
         title: safeTitle,
-        authorName: safeAuthor,
-        authorUrl: data?.author_url || (authorHandle ? `https://www.tiktok.com/@${authorHandle}` : void 0),
+        authorName: safeAuthorName,
+        authorHandle: safeAuthorHandle,
+        authorUrl: safeAuthorUrl,
         thumbnailUrl: safeThumbnail,
         providerName: "TikTok",
-        width: 325,
-        height: 578
+        width: typeof data?.width === "number" ? data.width : 325,
+        height: typeof data?.height === "number" ? data.height : 578,
+        metadata: {
+          oembedAvailable: true,
+          fromCache: false,
+          hasThumbnail: Boolean(safeThumbnail),
+          hasTitle: Boolean(safeTitle),
+          hasAuthorName: Boolean(safeAuthorName),
+          hasAuthorHandle: Boolean(safeAuthorHandle),
+          warning: missingParts.length > 0 ? `TikTok oEmbed no devolvi\xF3: ${missingParts.join(", ")}.` : void 0
+        }
       }
     };
   } catch (err) {
-    if (err?.status === 404) {
+    if (err?.status === 404 || err?.status === 401 || err?.status === 403 || err?.status === 400) {
       return {
         success: false,
         state: "unavailable",
-        message: "No se pudo generar la vista previa. El enlace original puede registrarse igualmente."
+        message: "TikTok no devolvi\xF3 datos para este enlace (puede ser privado, haber sido eliminado o haber expirado). Puedes conservar el enlace original o completar los campos manualmente."
       };
     }
-    if (/^\d{15,25}$/.test(videoId)) {
+    if (numericFallbackId) {
       return {
         success: true,
         state: "ready",
         data: {
           platform: "tiktok",
-          videoId,
+          videoId: numericFallbackId,
           canonicalUrl,
-          embedUrl,
-          title: "Video de TikTok",
-          authorName: authorHandle ? `@${authorHandle}` : "TikTok",
+          embedUrl: buildEmbedUrl(numericFallbackId),
+          title: void 0,
+          authorName: void 0,
+          authorHandle: cleanParamHandle,
+          authorUrl: cleanParamHandle ? `https://www.tiktok.com/@${cleanParamHandle}` : void 0,
+          thumbnailUrl: void 0,
           providerName: "TikTok",
           width: 325,
-          height: 578
+          height: 578,
+          metadata: {
+            oembedAvailable: false,
+            fromCache: false,
+            hasThumbnail: false,
+            hasTitle: false,
+            hasAuthorName: false,
+            hasAuthorHandle: Boolean(cleanParamHandle),
+            warning: "TikTok no respondi\xF3 a la consulta oEmbed. Se prepar\xF3 el reproductor oficial, pero debes completar o verificar manualmente los metadatos."
+          }
         }
       };
     }
     return {
       success: false,
       state: "provider_error",
-      message: "Error temporal del proveedor. Puedes registrar el video con su enlace original."
+      message: "Error temporal del proveedor TikTok. Puedes registrar el video con su enlace original y completar los metadatos manualmente."
     };
   }
 }
@@ -53638,7 +54468,7 @@ function resolveInstagramPreview(shortcode, canonicalUrl) {
 
 // src/server/creatorsRoutes.ts
 var creatorsRouter = Router2();
-creatorsRouter.get("/oembed", async (req, res) => {
+creatorsRouter.get("/oembed", oembedRateLimiter, async (req, res) => {
   const rawUrl = req.query.url;
   if (!rawUrl || typeof rawUrl !== "string") {
     res.status(400).json({
@@ -53778,32 +54608,29 @@ creatorsRouter.post("/submissions", requireAuth, submissionRateLimiter, async (r
       parsed.data.externalVideoId
     );
     if (existing) {
-      if (existing.status === "APPROVED") {
-        res.status(409).json({
-          success: false,
-          error: "Este video ya se encuentra publicado y aprobado en LibertadGO."
-        });
-        return;
-      }
-      if (existing.status === "PENDING") {
-        res.status(409).json({
-          success: false,
-          error: "Este video ya ha sido enviado y se encuentra en revisi\xF3n en la bandeja de moderaci\xF3n."
-        });
-        return;
-      }
-    }
-    const invalidPlaceIds = placeIds.filter(
-      (pId) => !INITIAL_PLACES.some((p) => p.id === pId)
-    );
-    if (invalidPlaceIds.length > 0) {
-      res.status(400).json({
+      const statusMessages = {
+        APPROVED: "Este video ya se encuentra publicado y aprobado en RiyMo.",
+        PENDING: "Este video ya ha sido enviado y se encuentra en revisi\xF3n en la bandeja de moderaci\xF3n.",
+        OBSERVED: "Este video ya fue registrado anteriormente y se encuentra observado por moderaci\xF3n.",
+        REJECTED: "Este video ya fue registrado anteriormente y no fue aprobado en moderaci\xF3n.",
+        HIDDEN: "Este video ya se encuentra registrado en el cat\xE1logo (actualmente oculto)."
+      };
+      res.status(409).json({
         success: false,
-        error: `Los siguientes lugares no existen en el cat\xE1logo tur\xEDstico: ${invalidPlaceIds.join(", ")}`
+        error: statusMessages[existing.status] || `Este video ya se encuentra registrado con estado: ${existing.status}.`
       });
       return;
     }
-    const uniquePlaceIds = Array.from(new Set(placeIds));
+    const placeValidation = await validatePlaceIdsForAssociation(placeIds);
+    const placeValidationError = formatPlaceValidationError(placeValidation);
+    if (placeValidationError) {
+      res.status(400).json({
+        success: false,
+        error: placeValidationError
+      });
+      return;
+    }
+    const uniquePlaceIds = placeValidation.uniqueIds;
     if (primaryPlaceId && uniquePlaceIds.length > 0 && !uniquePlaceIds.includes(primaryPlaceId)) {
       res.status(400).json({
         success: false,
@@ -53837,6 +54664,13 @@ creatorsRouter.post("/submissions", requireAuth, submissionRateLimiter, async (r
       message: "Video enviado exitosamente. Tu publicaci\xF3n est\xE1 en revisi\xF3n por el equipo de moderaci\xF3n."
     });
   } catch (err) {
+    if (err?.code === "23505") {
+      res.status(409).json({
+        success: false,
+        error: "Este video ya se encuentra registrado en la plataforma."
+      });
+      return;
+    }
     console.error("[Creators Error] Error submitting video:", err);
     res.status(500).json({ success: false, error: "Error interno al enviar la publicaci\xF3n" });
   }
@@ -53948,6 +54782,14 @@ creatorsRouter.post("/videos/:id/save", requireAuth, saveVideoRateLimiter, async
 creatorsRouter.get("/places/:placeId/videos", async (req, res) => {
   const repo = getCreatorsRepository();
   try {
+    const place = await getPlaceRepository().getPlaceById(req.params.placeId);
+    if (!place || place.status !== "PUBLISHED") {
+      res.status(404).json({
+        success: false,
+        error: "Lugar tur\xEDstico no encontrado o no disponible p\xFAblicamente"
+      });
+      return;
+    }
     const videos = await repo.getVideosForPlace(req.params.placeId);
     const sanitizedVideos = videos.map((v) => sanitizePublicVideo(v, req));
     res.json({
@@ -53965,6 +54807,7 @@ creatorsRouter.get("/places/:placeId/videos", async (req, res) => {
 // src/server/adminRoutes.ts
 import express, { Router as Router4 } from "express";
 init_repositories();
+init_interfaces();
 init_placeRepository();
 init_initialPlaces();
 
@@ -54048,8 +54891,73 @@ function validateImageSignature(buffer) {
     error: "Formato no soportado. Solo se permiten im\xE1genes en formato JPG, JPEG, PNG o WebP."
   };
 }
-async function uploadCreatorAvatar(fileBuffer, originalFilename, providedMime) {
-  if (fileBuffer.length > MAX_AVATAR_SIZE_BYTES) {
+var MAX_IMAGE_SIZE_BYTES = MAX_AVATAR_SIZE_BYTES;
+var SAFE_OBJECT_FILENAME_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]*$/;
+function isSafeStorageFilename(filename) {
+  if (!filename || filename.includes("..") || filename.includes("/") || filename.includes("\\")) {
+    return false;
+  }
+  return SAFE_OBJECT_FILENAME_RE.test(filename);
+}
+function getAuthorizedR2Origin(parsedUrl) {
+  const publicBaseUrl = (process.env.R2_PUBLIC_URL || "").replace(/\/$/, "");
+  const bucket = (process.env.R2_BUCKET_NAME || "").trim();
+  if (publicBaseUrl) {
+    try {
+      const parsedConfigured = new URL(publicBaseUrl);
+      if (parsedUrl.origin === parsedConfigured.origin) {
+        return true;
+      }
+    } catch {
+    }
+  }
+  if (bucket && (parsedUrl.hostname.endsWith(".r2.dev") || parsedUrl.hostname.endsWith(".r2.cloudflarestorage.com"))) {
+    return true;
+  }
+  if (cachedS3Client && (parsedUrl.hostname === "media.wayra.pe" || parsedUrl.hostname === "r2.test")) {
+    return true;
+  }
+  return false;
+}
+function extractScopedKey(targetUrlOrKey, allowedPrefix) {
+  if (!targetUrlOrKey || typeof targetUrlOrKey !== "string") return null;
+  const trimmed = targetUrlOrKey.trim();
+  if (!trimmed || trimmed.includes("..") || trimmed.includes("\\") || /%[0-9a-f]{2}/i.test(trimmed)) {
+    return null;
+  }
+  const localPrefix = `/uploads/${allowedPrefix}/`;
+  if (trimmed.startsWith(localPrefix)) {
+    const filename = trimmed.slice(localPrefix.length);
+    if (!isSafeStorageFilename(filename)) return null;
+    return { kind: "local", key: `${allowedPrefix}/${filename}`, filename };
+  }
+  const keyPrefix = `${allowedPrefix}/`;
+  if (trimmed.startsWith(keyPrefix)) {
+    const filename = trimmed.slice(keyPrefix.length);
+    if (!isSafeStorageFilename(filename)) return null;
+    return { kind: "r2", key: `${allowedPrefix}/${filename}`, filename };
+  }
+  if (trimmed.startsWith("http://") || trimmed.startsWith("https://")) {
+    try {
+      const parsedUrl = new URL(trimmed);
+      if (parsedUrl.protocol !== "http:" && parsedUrl.protocol !== "https:") return null;
+      if (!getAuthorizedR2Origin(parsedUrl)) return null;
+      const pathPrefix = `/${allowedPrefix}/`;
+      if (!parsedUrl.pathname.startsWith(pathPrefix)) return null;
+      const filename = parsedUrl.pathname.slice(pathPrefix.length);
+      if (!isSafeStorageFilename(filename)) return null;
+      return { kind: "r2", key: `${allowedPrefix}/${filename}`, filename };
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+function resolvePlaceImageDeletionTarget(urlOrKey) {
+  return extractScopedKey(urlOrKey, "places");
+}
+async function uploadScopedImage(fileBuffer, options) {
+  if (fileBuffer.length > MAX_IMAGE_SIZE_BYTES) {
     throw new Error(
       `El tama\xF1o del archivo (${(fileBuffer.length / (1024 * 1024)).toFixed(2)} MB) excede el l\xEDmite m\xE1ximo permitido de 5 MB`
     );
@@ -54069,14 +54977,16 @@ async function uploadCreatorAvatar(fileBuffer, originalFilename, providedMime) {
   };
   const extension = extMap[mimeType] || ".jpg";
   const randomSuffix = crypto4.randomBytes(6).toString("hex");
-  const safeFilename = `creator_avatar_${Date.now()}_${randomSuffix}${extension}`;
-  const key = `avatars/${safeFilename}`;
+  const safeFilename = `${options.filenamePrefix}_${Date.now()}_${randomSuffix}${extension}`;
+  const key = `${options.prefix}/${safeFilename}`;
   const r2Status = getR2ConfigStatus();
   if (r2Status.isConfigured || cachedS3Client) {
     try {
       const client = getR2Client();
       const bucket = (process.env.R2_BUCKET_NAME || "wayra-avatars").trim();
-      console.log(`[Storage] Subiendo avatar a Cloudflare R2 (bucket: "${bucket}", key: "${key}", tama\xF1o: ${(fileBuffer.length / 1024).toFixed(1)} KB)...`);
+      console.log(
+        `[Storage] Subiendo ${options.label} a Cloudflare R2 (bucket: "${bucket}", key: "${key}", tama\xF1o: ${(fileBuffer.length / 1024).toFixed(1)} KB)...`
+      );
       await client.send(
         new PutObjectCommand({
           Bucket: bucket,
@@ -54088,7 +54998,7 @@ async function uploadCreatorAvatar(fileBuffer, originalFilename, providedMime) {
       );
       const publicBaseUrl = (process.env.R2_PUBLIC_URL || "").replace(/\/$/, "");
       const publicUrl = publicBaseUrl ? `${publicBaseUrl}/${key}` : `https://${bucket}.r2.dev/${key}`;
-      console.log(`[Storage] Avatar persistido exitosamente en Cloudflare R2: ${publicUrl}`);
+      console.log(`[Storage] ${options.label} persistida exitosamente en Cloudflare R2: ${publicUrl}`);
       return {
         url: publicUrl,
         filename: safeFilename,
@@ -54098,7 +55008,7 @@ async function uploadCreatorAvatar(fileBuffer, originalFilename, providedMime) {
         storage: "r2"
       };
     } catch (err) {
-      console.error("[Storage Error] Fall\xF3 la subida a Cloudflare R2:", err);
+      console.error(`[Storage Error] Fall\xF3 la subida de ${options.label} a Cloudflare R2:`, err instanceof Error ? err.message : err);
       if (process.env.NODE_ENV === "production") {
         const errorMsg = err instanceof Error ? err.message : "Error al comunicar con Cloudflare R2";
         throw new Error(`Error de persistencia en Cloudflare R2: ${errorMsg}`);
@@ -54107,19 +55017,20 @@ async function uploadCreatorAvatar(fileBuffer, originalFilename, providedMime) {
     }
   }
   if (process.env.NODE_ENV === "production") {
-    throw new Error(
-      "El almacenamiento persistente Cloudflare R2 no est\xE1 configurado en producci\xF3n. En Google Cloud Run el almacenamiento local es ef\xEDmero y se destruye al reiniciar instancias. Configure R2_ACCOUNT_ID, R2_ACCESS_KEY_ID, R2_SECRET_ACCESS_KEY, R2_BUCKET_NAME y R2_PUBLIC_URL en Cloud Run para habilitar la persistencia de fotograf\xEDas de creadores."
-    );
+    throw new Error(options.missingR2ProdError);
   }
   const publicDir = path.resolve(__dirname, "../../../public");
-  const avatarsDir = path.join(publicDir, "uploads", "avatars");
-  if (!fs.existsSync(avatarsDir)) {
-    fs.mkdirSync(avatarsDir, { recursive: true });
+  const targetDir = path.resolve(publicDir, "uploads", options.prefix);
+  if (!fs.existsSync(targetDir)) {
+    fs.mkdirSync(targetDir, { recursive: true });
   }
-  const targetPath = path.join(avatarsDir, safeFilename);
+  const targetPath = path.resolve(targetDir, safeFilename);
+  if (!targetPath.startsWith(targetDir + path.sep)) {
+    throw new Error("Ruta de almacenamiento inv\xE1lida");
+  }
   fs.writeFileSync(targetPath, fileBuffer);
-  const localUrl = `/uploads/avatars/${safeFilename}`;
-  console.log(`[Storage Dev] Avatar guardado en almacenamiento local de desarrollo: ${localUrl} (${(fileBuffer.length / 1024).toFixed(1)} KB)`);
+  const localUrl = `/uploads/${options.prefix}/${safeFilename}`;
+  console.log(`[Storage Dev] ${options.label} guardada localmente: ${localUrl} (${(fileBuffer.length / 1024).toFixed(1)} KB)`);
   return {
     url: localUrl,
     filename: safeFilename,
@@ -54129,75 +55040,67 @@ async function uploadCreatorAvatar(fileBuffer, originalFilename, providedMime) {
     storage: "local"
   };
 }
-async function deleteAvatar(avatarUrl) {
-  if (!avatarUrl || typeof avatarUrl !== "string") return false;
-  if (avatarUrl.startsWith("/uploads/avatars/")) {
-    const filename = path.basename(avatarUrl);
-    if (!/^[a-zA-Z0-9_\-\.]+$/.test(filename)) {
+async function deleteScopedImage(targetUrlOrKey, allowedPrefix) {
+  const target = extractScopedKey(targetUrlOrKey, allowedPrefix);
+  if (!target) {
+    console.warn(`[Storage Security] Rechazo de eliminaci\xF3n: destino inv\xE1lido o fuera del prefijo "${allowedPrefix}/"`);
+    return false;
+  }
+  if (target.kind === "local") {
+    const publicDir = path.resolve(__dirname, "../../../public");
+    const baseDir = path.resolve(publicDir, "uploads", allowedPrefix);
+    const targetPath = path.resolve(baseDir, target.filename);
+    if (!targetPath.startsWith(baseDir + path.sep)) {
       return false;
     }
-    const publicDir = path.resolve(__dirname, "../../../public");
-    const targetPath = path.join(publicDir, "uploads", "avatars", filename);
     try {
       if (fs.existsSync(targetPath)) {
         fs.unlinkSync(targetPath);
-        console.log(`[Storage] Archivo de avatar local eliminado: ${targetPath}`);
+        console.log(`[Storage] Archivo local eliminado: /uploads/${allowedPrefix}/${target.filename}`);
         return true;
       }
     } catch (err) {
-      console.error(`[Storage Error] Fall\xF3 eliminaci\xF3n de avatar local ${targetPath}:`, err);
+      console.error(`[Storage Error] Fall\xF3 eliminaci\xF3n local de ${target.key}:`, err instanceof Error ? err.message : err);
     }
     return false;
   }
-  if (avatarUrl.startsWith("http://") || avatarUrl.startsWith("https://")) {
-    try {
-      const parsedUrl = new URL(avatarUrl);
-      const publicBaseUrl = (process.env.R2_PUBLIC_URL || "").replace(/\/$/, "");
-      const bucket = (process.env.R2_BUCKET_NAME || "").trim();
-      let isAuthorizedOrigin = false;
-      if (publicBaseUrl) {
-        try {
-          const parsedConfigured = new URL(publicBaseUrl);
-          if (parsedUrl.origin === parsedConfigured.origin) {
-            isAuthorizedOrigin = true;
-          }
-        } catch {
-        }
-      }
-      if (bucket && (parsedUrl.hostname.includes(".r2.dev") || parsedUrl.hostname.includes(".r2.cloudflarestorage.com"))) {
-        isAuthorizedOrigin = true;
-      }
-      if (cachedS3Client && (parsedUrl.hostname === "media.wayra.pe" || parsedUrl.hostname === "r2.test")) {
-        isAuthorizedOrigin = true;
-      }
-      if (!isAuthorizedOrigin) {
-        console.warn(`[Storage Security] Rechazo de eliminaci\xF3n: La URL ${avatarUrl} no pertenece al dominio R2 autorizado`);
-        return false;
-      }
-      if (!parsedUrl.pathname.includes("/avatars/")) {
-        console.warn(`[Storage Security] Rechazo de eliminaci\xF3n: La ruta ${parsedUrl.pathname} no est\xE1 dentro del prefijo /avatars/`);
-        return false;
-      }
-      const filename = path.basename(parsedUrl.pathname);
-      if (!/^[a-zA-Z0-9_\-\.]+$/.test(filename)) {
-        return false;
-      }
-      const key = `avatars/${filename}`;
-      const client = getR2Client();
-      await client.send(
-        new DeleteObjectCommand({
-          Bucket: bucket || "wayra-avatars",
-          Key: key
-        })
-      );
-      console.log(`[Storage] Objeto eliminado exitosamente de Cloudflare R2: ${key}`);
-      return true;
-    } catch (err) {
-      console.error(`[Storage Error] Error al eliminar objeto de Cloudflare R2:`, err);
-      return false;
-    }
+  try {
+    const bucket = (process.env.R2_BUCKET_NAME || "").trim();
+    const client = getR2Client();
+    await client.send(
+      new DeleteObjectCommand({
+        Bucket: bucket || "wayra-avatars",
+        Key: target.key
+      })
+    );
+    console.log(`[Storage] Objeto eliminado exitosamente de Cloudflare R2: ${target.key}`);
+    return true;
+  } catch (err) {
+    console.error(`[Storage Error] Error al eliminar objeto ${target.key} de Cloudflare R2:`, err instanceof Error ? err.message : err);
+    return false;
   }
-  return false;
+}
+async function uploadCreatorAvatar(fileBuffer, _originalFilename, _providedMime) {
+  return uploadScopedImage(fileBuffer, {
+    prefix: "avatars",
+    filenamePrefix: "creator_avatar",
+    label: "avatar",
+    missingR2ProdError: "El almacenamiento persistente Cloudflare R2 no est\xE1 configurado en producci\xF3n. En Google Cloud Run el almacenamiento local es ef\xEDmero y se destruye al reiniciar instancias. Configure R2_ACCOUNT_ID, R2_ACCESS_KEY_ID, R2_SECRET_ACCESS_KEY, R2_BUCKET_NAME y R2_PUBLIC_URL en Cloud Run para habilitar la persistencia de fotograf\xEDas de creadores."
+  });
+}
+async function uploadPlaceImage(fileBuffer, _originalFilename, _providedMime) {
+  return uploadScopedImage(fileBuffer, {
+    prefix: "places",
+    filenamePrefix: "place_img",
+    label: "imagen de lugar",
+    missingR2ProdError: "El almacenamiento persistente Cloudflare R2 no est\xE1 configurado en producci\xF3n. Configure R2_ACCOUNT_ID, R2_ACCESS_KEY_ID, R2_SECRET_ACCESS_KEY, R2_BUCKET_NAME y R2_PUBLIC_URL para subir fotograf\xEDas de lugares tur\xEDsticos."
+  });
+}
+async function deleteAvatar(avatarUrl) {
+  return deleteScopedImage(avatarUrl, "avatars");
+}
+async function deletePlaceImage(placeImageUrlOrKey) {
+  return deleteScopedImage(placeImageUrlOrKey, "places");
 }
 
 // src/server/placesSchemas.ts
@@ -54285,6 +55188,40 @@ function normalizeOptionalNumber(value) {
   if (typeof value === "string" && value.trim() === "") return void 0;
   return value;
 }
+var PLACE_IMAGE_LOCAL_PREFIXES = ["/images/places/", "/uploads/places/"];
+var PLACE_IMAGE_MAX_URL_LENGTH = 2048;
+var PLACE_IMAGE_SAFE_FILENAME_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]*\.(?:webp|jpe?g|png|gif|avif)$/i;
+var CONTROL_OR_WHITESPACE_RE = /[\u0000-\u001F\u007F\s]/;
+function isValidHttpUrl(value) {
+  const trimmed = value.trim();
+  if (!trimmed || trimmed.length > PLACE_IMAGE_MAX_URL_LENGTH) return false;
+  if (CONTROL_OR_WHITESPACE_RE.test(trimmed)) return false;
+  try {
+    const parsed = new URL(trimmed);
+    return parsed.protocol === "http:" || parsed.protocol === "https:";
+  } catch {
+    return false;
+  }
+}
+function isSafeLocalPlaceImagePath(value) {
+  const trimmed = value.trim();
+  if (!trimmed || trimmed.length > PLACE_IMAGE_MAX_URL_LENGTH) return false;
+  if (CONTROL_OR_WHITESPACE_RE.test(trimmed)) return false;
+  if (trimmed.startsWith("//") || trimmed.includes("\\")) return false;
+  if (trimmed.includes("..") || trimmed.includes("?") || trimmed.includes("#")) return false;
+  if (/%[0-9a-f]{2}/i.test(trimmed)) return false;
+  const matchedPrefix = PLACE_IMAGE_LOCAL_PREFIXES.find((prefix) => trimmed.startsWith(prefix));
+  if (!matchedPrefix) return false;
+  const filename = trimmed.slice(matchedPrefix.length);
+  if (!filename || filename.includes("/")) return false;
+  return PLACE_IMAGE_SAFE_FILENAME_RE.test(filename);
+}
+function isValidPlaceImageUrl(value) {
+  if (typeof value !== "string") return false;
+  const trimmed = value.trim();
+  if (!trimmed || trimmed.length > PLACE_IMAGE_MAX_URL_LENGTH) return false;
+  return isValidHttpUrl(trimmed) || isSafeLocalPlaceImagePath(trimmed);
+}
 function getPlaceFieldLabel(field) {
   if (PLACE_FIELD_LABELS[field]) return PLACE_FIELD_LABELS[field];
   const baseField = field.split(".")[0];
@@ -54322,7 +55259,10 @@ var PlaceCoordinatesSchema = z3.object(
 });
 var PlaceImageSchema = z3.object({
   id: optionalText("El identificador de la imagen", 200),
-  url: z3.string({ message: "La URL de la imagen es obligatoria" }).trim().url("La URL de la imagen no es v\xE1lida"),
+  url: z3.string({ message: "La URL de la imagen es obligatoria" }).trim().min(1, "La URL de la imagen es obligatoria").max(2048, "La URL de la imagen es demasiado larga").refine(
+    isValidPlaceImageUrl,
+    "La URL de la imagen no es v\xE1lida. Usa una URL http(s) o una ruta local segura (/images/places/... o /uploads/places/...)."
+  ),
   caption: optionalText("El pie de foto", 500),
   author: optionalText("El autor de la imagen", 200),
   license: optionalText("La licencia de la imagen", 200),
@@ -54721,7 +55661,13 @@ function toIsoDate(value) {
 async function buildUnifiedAuditEntries(placeRepo, creatorsRepo) {
   const [placeLogs, creatorLogs, videoLogs, placesResult] = await Promise.all([
     placeRepo.getAuditLogs("all", 250),
-    creatorsRepo.getCreatorAuditLogs("all", 250),
+    creatorsRepo.getCreatorAuditLogs("all", 250).catch((err) => {
+      if (err instanceof CreatorAuditUnavailableError) {
+        console.warn("[Admin Audit] creator_audit_logs no disponible en PostgreSQL; se omiten logs de creadores sin usar respaldo en memoria.");
+        return [];
+      }
+      throw err;
+    }),
     creatorsRepo.getAllModerationLogs(250),
     placeRepo.listPlaces({ limit: 500 })
   ]);
@@ -55108,20 +56054,34 @@ adminRouter.get("/metrics", async (_req, res) => {
 });
 adminRouter.get("/moderation/queue", async (req, res) => {
   const repo = getCreatorsRepository();
-  const rawStatus = typeof req.query.status === "string" ? req.query.status : "ALL";
+  const rawStatus = typeof req.query.status === "string" ? req.query.status.trim().toUpperCase() : "ALL";
   const validStatuses = ["PENDING", "APPROVED", "OBSERVED", "REJECTED", "HIDDEN"];
   const statusFilter = rawStatus === "ALL" ? "ALL" : validStatuses.includes(rawStatus) ? rawStatus : "ALL";
+  const platform = typeof req.query.platform === "string" ? req.query.platform.trim() : void 0;
+  const localityId = typeof req.query.localityId === "string" ? req.query.localityId.trim() : void 0;
+  const category = typeof req.query.category === "string" ? req.query.category.trim() : void 0;
+  const rawHasCreator = typeof req.query.hasCreator === "string" ? req.query.hasCreator.trim().toLowerCase() : "all";
+  const hasCreator = rawHasCreator === "linked" || rawHasCreator === "external" ? rawHasCreator : "all";
+  const rawHasThumbnail = typeof req.query.hasThumbnail === "string" ? req.query.hasThumbnail.trim().toLowerCase() : "all";
+  const hasThumbnail = rawHasThumbnail === "with" || rawHasThumbnail === "without" ? rawHasThumbnail : "all";
+  const q = typeof req.query.q === "string" ? req.query.q.trim() : void 0;
+  const page = Math.max(1, Math.floor(Number(req.query.page) || 1));
+  const limit = Math.min(50, Math.max(1, Math.floor(Number(req.query.limit) || 12)));
   try {
-    let queue;
-    if (statusFilter === "ALL") {
-      const batches = await Promise.all(validStatuses.map((status) => repo.listModerationQueue(status)));
-      queue = batches.flat();
-    } else {
-      queue = await repo.listModerationQueue(statusFilter);
-    }
-    const videoIds = queue.map((v) => v.id);
+    const result = await repo.queryModerationQueue({
+      status: statusFilter,
+      platform: platform && platform !== "ALL" ? platform : void 0,
+      localityId: localityId && localityId !== "ALL" ? localityId : void 0,
+      category: category && category !== "ALL" ? category : void 0,
+      hasCreator,
+      hasThumbnail,
+      q: q || void 0,
+      page,
+      limit
+    });
+    const videoIds = result.videos.map((v) => v.id);
     const placesMap = typeof repo.getPlacesForVideos === "function" ? await repo.getPlacesForVideos(videoIds) : null;
-    const enriched = await Promise.all(queue.map(async (v) => ({
+    const enriched = await Promise.all(result.videos.map(async (v) => ({
       ...v,
       places: placesMap ? placesMap[v.id] || [] : await repo.getPlacesForVideo(v.id)
     })));
@@ -55129,6 +56089,11 @@ adminRouter.get("/moderation/queue", async (req, res) => {
       success: true,
       data: enriched,
       count: enriched.length,
+      total: result.total,
+      page: result.page,
+      limit: result.limit,
+      totalPages: result.totalPages,
+      countsByStatus: result.countsByStatus,
       status: statusFilter
     });
   } catch (err) {
@@ -55155,32 +56120,93 @@ adminRouter.post("/moderation/:id/action", async (req, res) => {
       return;
     }
     const previousStatus = submission.status;
+    if (action === "RESTORE" && previousStatus !== "HIDDEN") {
+      res.status(400).json({
+        success: false,
+        error: `Solo se pueden restaurar videos en estado HIDDEN (oculto). Estado actual: ${previousStatus}.`
+      });
+      return;
+    }
+    if (action === "APPROVE" && previousStatus === "HIDDEN") {
+      res.status(400).json({
+        success: false,
+        error: "Los videos ocultos deben reactivarse mediante la acci\xF3n expl\xEDcita \xABRestaurar video\xBB (RESTORE)."
+      });
+      return;
+    }
+    if (action === "APPROVE" && previousStatus === "APPROVED") {
+      res.status(400).json({
+        success: false,
+        error: "Este video ya se encuentra aprobado y visible p\xFAblicamente."
+      });
+      return;
+    }
+    if (action === "HIDE" && previousStatus !== "APPROVED") {
+      res.status(400).json({
+        success: false,
+        error: `Solo se pueden ocultar videos que est\xE9n actualmente publicados (APPROVED). Estado actual: ${previousStatus}.`
+      });
+      return;
+    }
+    if (action === "OBSERVE" && previousStatus === "OBSERVED") {
+      res.status(400).json({
+        success: false,
+        error: "Este video ya se encuentra en estado OBSERVED."
+      });
+      return;
+    }
+    if (action === "REJECT" && previousStatus === "REJECTED") {
+      res.status(400).json({
+        success: false,
+        error: "Este video ya se encuentra en estado REJECTED."
+      });
+      return;
+    }
     const actionToStatusMap = {
       APPROVE: "APPROVED",
       REJECT: "REJECTED",
       OBSERVE: "OBSERVED",
-      HIDE: "HIDDEN"
+      HIDE: "HIDDEN",
+      RESTORE: "APPROVED"
     };
     const newStatus = actionToStatusMap[action];
-    const validPlaceIds = verifiedPlaceIds && Array.isArray(verifiedPlaceIds) ? verifiedPlaceIds.filter((pId) => INITIAL_PLACES.some((p) => p.id === pId)) : void 0;
+    const resolvedReason = reason && reason.trim().length > 0 ? reason.trim() : action === "RESTORE" ? "Video restaurado al cat\xE1logo p\xFAblico desde estado oculto." : action === "APPROVE" ? "Aprobado por el equipo editorial." : null;
+    const resolvedInternalNotes = internalNotes && internalNotes.trim().length > 0 ? internalNotes.trim() : null;
+    let validPlaceIds = void 0;
+    if (verifiedPlaceIds && Array.isArray(verifiedPlaceIds)) {
+      const placeValidation = await validatePlaceIdsForAssociation(verifiedPlaceIds);
+      const placeValidationError = formatPlaceValidationError(placeValidation);
+      if (placeValidationError) {
+        res.status(400).json({ success: false, error: placeValidationError });
+        return;
+      }
+      validPlaceIds = placeValidation.uniqueIds;
+    }
     const auditPayload = {
       adminUserId: req.user.userId,
       adminName: req.user.name,
       action,
       previousStatus,
       newStatus,
-      reason: reason || null,
-      internalNotes: internalNotes || null
+      reason: resolvedReason,
+      internalNotes: resolvedInternalNotes
     };
     const updated = await repo.updateSubmissionStatus(
       submission.id,
       newStatus,
-      reason || null,
+      resolvedReason,
       req.user.userId,
       auditPayload,
       validPlaceIds
     );
-    res.json({ success: true, data: updated, message: `Publicaci\xF3n moderada con \xE9xito. Estado: ${newStatus}` });
+    const successMessages = {
+      APPROVE: "Video aprobado y publicado correctamente.",
+      OBSERVE: "Video marcado como observado.",
+      REJECT: "Video rechazado correctamente.",
+      HIDE: "Video ocultado del cat\xE1logo p\xFAblico.",
+      RESTORE: "Video restaurado correctamente. Ya vuelve a estar disponible p\xFAblicamente."
+    };
+    res.json({ success: true, data: updated, message: successMessages[action] });
   } catch (err) {
     console.error("[Admin Error] Error performing moderation action:", err);
     res.status(500).json({ success: false, error: "Error interno al procesar acci\xF3n de moderaci\xF3n" });
@@ -55207,11 +56233,6 @@ adminRouter.put("/moderation/:id/places", async (req, res) => {
     return;
   }
   const { placeIds, primaryPlaceId } = parseResult.data;
-  const invalidPlaceIds = placeIds.filter((pId) => !INITIAL_PLACES.some((p) => p.id === pId));
-  if (invalidPlaceIds.length > 0) {
-    res.status(400).json({ success: false, error: `Los siguientes lugares no existen en el cat\xE1logo tur\xEDstico: ${invalidPlaceIds.join(", ")}` });
-    return;
-  }
   const uniquePlaceIds = Array.from(new Set(placeIds));
   if (primaryPlaceId && uniquePlaceIds.length > 0 && !uniquePlaceIds.includes(primaryPlaceId)) {
     res.status(400).json({ success: false, error: "El lugar principal debe pertenecer a la lista de lugares asociados" });
@@ -55225,7 +56246,14 @@ adminRouter.put("/moderation/:id/places", async (req, res) => {
       return;
     }
     const previousPlaces = await repo.getPlacesForVideo(req.params.id);
-    await repo.associatePlaces(req.params.id, uniquePlaceIds, primaryPlaceId);
+    const existingPlaceIdsSet = new Set(previousPlaces.map((p) => p.id));
+    const placeValidation = await validatePlaceIdsForAssociation(uniquePlaceIds, existingPlaceIdsSet);
+    const placeValidationError = formatPlaceValidationError(placeValidation);
+    if (placeValidationError) {
+      res.status(400).json({ success: false, error: placeValidationError });
+      return;
+    }
+    await repo.associatePlaces(req.params.id, placeValidation.uniqueIds, primaryPlaceId);
     const updatedPlaces = await repo.getPlacesForVideo(req.params.id);
     const addedPlaceIds = uniquePlaceIds.filter((id) => !previousPlaces.some((p) => p.id === id));
     const removedPlaceIds = previousPlaces.map((p) => p.id).filter((id) => !uniquePlaceIds.includes(id));
@@ -55286,12 +56314,13 @@ adminRouter.post("/videos", async (req, res) => {
       res.status(409).json({ success: false, error: `Este video ya se encuentra registrado con estado: ${existing.status}` });
       return;
     }
-    const invalidPlaceIds = placeIds.filter((pId) => !INITIAL_PLACES.some((p) => p.id === pId));
-    if (invalidPlaceIds.length > 0) {
-      res.status(400).json({ success: false, error: `Los siguientes lugares no existen en el cat\xE1logo tur\xEDstico: ${invalidPlaceIds.join(", ")}` });
+    const placeValidation = await validatePlaceIdsForAssociation(placeIds);
+    const placeValidationError = formatPlaceValidationError(placeValidation);
+    if (placeValidationError) {
+      res.status(400).json({ success: false, error: placeValidationError });
       return;
     }
-    const uniquePlaceIds = Array.from(new Set(placeIds));
+    const uniquePlaceIds = placeValidation.uniqueIds;
     if (primaryPlaceId && uniquePlaceIds.length > 0 && !uniquePlaceIds.includes(primaryPlaceId)) {
       res.status(400).json({ success: false, error: "El lugar principal debe pertenecer a la lista de lugares asociados" });
       return;
@@ -55331,6 +56360,13 @@ adminRouter.post("/videos", async (req, res) => {
     );
     res.status(201).json({ success: true, data: submission, message: "Video registrado y enviado a revisi\xF3n" });
   } catch (err) {
+    if (err?.code === "23505") {
+      res.status(409).json({
+        success: false,
+        error: "Este video ya se encuentra registrado en el cat\xE1logo."
+      });
+      return;
+    }
     console.error("[Admin Error] Error creating video:", err);
     res.status(500).json({ success: false, error: "Error interno al registrar el video" });
   }
@@ -55352,16 +56388,26 @@ adminRouter.put("/videos/:id", async (req, res) => {
       res.status(404).json({ success: false, error: "Publicaci\xF3n de video no encontrada" });
       return;
     }
-    const { placeIds, primaryPlaceId, ...updateFields } = parseResult.data;
+    const { placeIds, primaryPlaceId, status: requestedStatus, ...updateFields } = parseResult.data;
+    if (requestedStatus !== void 0 && requestedStatus !== existing.status) {
+      res.status(400).json({
+        success: false,
+        error: "El estado de moderaci\xF3n no puede modificarse directamente desde la edici\xF3n de metadatos. Utiliza el flujo de moderaci\xF3n (Aprobar, Observar, Rechazar, Ocultar o Restaurar) para conservar la trazabilidad."
+      });
+      return;
+    }
     const previousPlaces = await repo.getPlacesForVideo(req.params.id);
+    let uniquePlaceIds = void 0;
     if (placeIds !== void 0) {
-      const invalidPlaceIds = placeIds.filter((pId) => !INITIAL_PLACES.some((p) => p.id === pId));
-      if (invalidPlaceIds.length > 0) {
-        res.status(400).json({ success: false, error: `Los siguientes lugares no existen en el cat\xE1logo tur\xEDstico: ${invalidPlaceIds.join(", ")}` });
+      const existingPlaceIdsSet = new Set(previousPlaces.map((p) => p.id));
+      const placeValidation = await validatePlaceIdsForAssociation(placeIds, existingPlaceIdsSet);
+      const placeValidationError = formatPlaceValidationError(placeValidation);
+      if (placeValidationError) {
+        res.status(400).json({ success: false, error: placeValidationError });
         return;
       }
+      uniquePlaceIds = placeValidation.uniqueIds;
     }
-    const uniquePlaceIds = placeIds !== void 0 ? Array.from(new Set(placeIds)) : void 0;
     if (uniquePlaceIds !== void 0 && primaryPlaceId && !uniquePlaceIds.includes(primaryPlaceId)) {
       res.status(400).json({ success: false, error: "El lugar principal debe pertenecer a la lista de lugares asociados" });
       return;
@@ -55379,13 +56425,12 @@ adminRouter.put("/videos/:id", async (req, res) => {
       placeChangeSummary = ` A\xF1adidos: ${addedPlaceIds.join(", ") || "ninguno"}; retirados: ${removedPlaceIds.join(", ") || "ninguno"}.`;
     }
     if (primaryPlaceId !== void 0) changedFields.push("primaryPlaceId");
-    const resultingStatus = updateFields.status || existing.status;
     const auditPayload = {
       adminUserId: req.user.userId,
       adminName: req.user.name,
       action: "UPDATE",
       previousStatus: existing.status,
-      newStatus: resultingStatus,
+      newStatus: existing.status,
       reason: "Edici\xF3n administrativa de metadatos o lugares asociados",
       internalNotes: `Modificado por ${req.user.name}.${placeChangeSummary}`,
       changedFields: changedFields.length > 0 ? changedFields : null
@@ -55397,11 +56442,110 @@ adminRouter.put("/videos/:id", async (req, res) => {
     res.status(500).json({ success: false, error: "Error interno al actualizar el video" });
   }
 });
-adminRouter.get("/creators", async (_req, res) => {
+var VALID_CREATOR_PLATFORMS = /* @__PURE__ */ new Set(["tiktok", "instagram", "youtube"]);
+var VALID_CREATOR_SORT_BY = /* @__PURE__ */ new Set([
+  "displayName",
+  "createdAt",
+  "updatedAt",
+  "totalApprovedVideos"
+]);
+function parseOptionalBoolFilter(raw) {
+  if (raw === "true" || raw === true) return true;
+  if (raw === "false" || raw === false) return false;
+  return "ALL";
+}
+function normalizeUserIdInput(raw) {
+  if (raw === void 0 || raw === null) return null;
+  const trimmed = raw.trim();
+  return trimmed.length > 0 ? trimmed : null;
+}
+function buildCreatorChangeSummary(existing, updated, changedKeys) {
+  if (changedKeys.length === 1 && changedKeys[0] === "isPublic") {
+    return {
+      action: "VISIBILITY_CHANGE",
+      summary: `Cambiado estado de visibilidad a ${updated.isPublic ? "P\xDABLICO" : "OCULTO"} para @${updated.handle}.`
+    };
+  }
+  if (changedKeys.length === 1 && changedKeys[0] === "isVerified") {
+    return {
+      action: "UPDATE",
+      summary: updated.isVerified ? `Otorgada verificaci\xF3n oficial al creador @${updated.handle}.` : `Retirada verificaci\xF3n oficial del creador @${updated.handle}.`
+    };
+  }
+  if (changedKeys.length === 1 && changedKeys[0] === "userId") {
+    return {
+      action: "UPDATE",
+      summary: updated.userId ? `Vinculada cuenta de usuario (${updated.userId}) al perfil @${updated.handle}.` : `Desvinculada la cuenta de usuario del perfil @${updated.handle}. Ahora es un perfil independiente.`
+    };
+  }
+  const notes = [];
+  if (existing.isPublic !== updated.isPublic) {
+    notes.push(`visibilidad: ${updated.isPublic ? "P\xDABLICO" : "OCULTO"}`);
+  }
+  if (existing.isVerified !== updated.isVerified) {
+    notes.push(`verificaci\xF3n: ${updated.isVerified ? "VERIFICADO" : "NO VERIFICADO"}`);
+  }
+  if (existing.userId !== updated.userId) {
+    notes.push(updated.userId ? `cuenta vinculada: ${updated.userId}` : "cuenta desvinculada");
+  }
+  if ((existing.avatarUrl || null) !== (updated.avatarUrl || null)) {
+    notes.push(updated.avatarUrl ? "fotograf\xEDa actualizada" : "fotograf\xEDa retirada");
+  }
+  const suffix = notes.length > 0 ? ` \u2014 ${notes.join("; ")}` : "";
+  return {
+    action: "UPDATE",
+    summary: `Actualizado perfil de creador @${updated.handle} (${changedKeys.join(", ")})${suffix}.`
+  };
+}
+adminRouter.get("/creators/options", async (_req, res) => {
   try {
     const repo = getCreatorsRepository();
     const creators = await repo.listAllCreators();
     res.json({ success: true, data: creators, total: creators.length });
+  } catch (err) {
+    console.error("[Admin Error] Error listing creator selector options:", err);
+    res.status(500).json({ success: false, error: "Error al consultar perfiles de creadores" });
+  }
+});
+adminRouter.get("/creators", async (req, res) => {
+  try {
+    const repo = getCreatorsRepository();
+    const query = req.query;
+    const wantsSelector = query.mode === "selector";
+    const hasDirectoryParams = query.page !== void 0 || query.limit !== void 0 || query.q !== void 0 || query.platform !== void 0 || query.isVerified !== void 0 || query.isPublic !== void 0 || query.hasAvatar !== void 0 || query.hasUserLink !== void 0 || query.hasApprovedVideos !== void 0 || query.sortBy !== void 0 || query.sortOrder !== void 0;
+    if (wantsSelector || !hasDirectoryParams) {
+      const creators = await repo.listAllCreators();
+      res.json({ success: true, data: creators, total: creators.length });
+      return;
+    }
+    const rawPlatform = typeof query.platform === "string" ? query.platform.toLowerCase() : "all";
+    const rawHasAvatar = typeof query.hasAvatar === "string" ? query.hasAvatar : "all";
+    const rawHasUserLink = typeof query.hasUserLink === "string" ? query.hasUserLink : "all";
+    const rawHasApprovedVideos = typeof query.hasApprovedVideos === "string" ? query.hasApprovedVideos : "all";
+    const rawSortBy = typeof query.sortBy === "string" ? query.sortBy : "totalApprovedVideos";
+    const filters = {
+      q: typeof query.q === "string" ? query.q : void 0,
+      platform: VALID_CREATOR_PLATFORMS.has(rawPlatform) ? rawPlatform : "ALL",
+      isVerified: parseOptionalBoolFilter(query.isVerified),
+      isPublic: parseOptionalBoolFilter(query.isPublic),
+      hasAvatar: rawHasAvatar === "with" || rawHasAvatar === "without" ? rawHasAvatar : "all",
+      hasUserLink: rawHasUserLink === "linked" || rawHasUserLink === "independent" ? rawHasUserLink : "all",
+      hasApprovedVideos: rawHasApprovedVideos === "with" || rawHasApprovedVideos === "without" ? rawHasApprovedVideos : "all",
+      sortBy: VALID_CREATOR_SORT_BY.has(rawSortBy) ? rawSortBy : "totalApprovedVideos",
+      sortOrder: query.sortOrder === "asc" ? "asc" : "desc",
+      page: query.page ? Number(query.page) : 1,
+      limit: query.limit ? Number(query.limit) : 12
+    };
+    const result = await repo.queryAdminCreators(filters);
+    res.json({
+      success: true,
+      data: result.creators,
+      total: result.total,
+      page: result.page,
+      limit: result.limit,
+      totalPages: result.totalPages,
+      summary: result.summary
+    });
   } catch (err) {
     console.error("[Admin Error] Error listing creators:", err);
     res.status(500).json({ success: false, error: "Error al consultar directorio de creadores" });
@@ -55418,15 +56562,32 @@ adminRouter.post("/creators", async (req, res) => {
     return;
   }
   const repo = getCreatorsRepository();
+  const authRepo = getAuthRepository();
   try {
     const existing = await repo.findCreatorProfileByHandle(parseResult.data.handle);
     if (existing) {
       res.status(409).json({ success: false, error: `El identificador @${parseResult.data.handle} ya est\xE1 registrado` });
       return;
     }
+    const normalizedUserId = normalizeUserIdInput(parseResult.data.userId);
+    if (normalizedUserId) {
+      const targetUser = await authRepo.findUserById(normalizedUserId);
+      if (!targetUser) {
+        res.status(400).json({ success: false, error: "La cuenta de usuario seleccionada no existe" });
+        return;
+      }
+      const alreadyLinked = await repo.findCreatorProfileByUserId(normalizedUserId);
+      if (alreadyLinked) {
+        res.status(409).json({
+          success: false,
+          error: `Esta cuenta de usuario ya est\xE1 vinculada al creador @${alreadyLinked.handle}`
+        });
+        return;
+      }
+    }
     const hasAudienceData = parseResult.data.tiktokFollowers !== void 0 || parseResult.data.instagramFollowers !== void 0 || parseResult.data.youtubeSubscribers !== void 0;
     const profile = await repo.createCreatorProfile({
-      userId: null,
+      userId: normalizedUserId,
       handle: parseResult.data.handle,
       displayName: parseResult.data.displayName,
       bio: parseResult.data.bio || null,
@@ -55442,18 +56603,44 @@ adminRouter.post("/creators", async (req, res) => {
       isPublic: parseResult.data.isPublic ?? true,
       isVerified: parseResult.data.isVerified ?? false
     });
-    await repo.addCreatorAuditLog({
-      creatorId: profile.id,
-      creatorHandle: profile.handle,
-      adminUserId: req.user.userId,
-      adminName: req.user.name,
-      action: "CREATE",
-      previousData: null,
-      newData: profile,
-      changeSummary: `Creado perfil de creador @${profile.handle} (${profile.displayName}) con plataforma ${profile.primaryPlatform}.`
+    let auditPersisted = true;
+    let auditWarning;
+    try {
+      await repo.addCreatorAuditLog({
+        creatorId: profile.id,
+        creatorHandle: profile.handle,
+        adminUserId: req.user.userId,
+        adminName: req.user.name,
+        action: "CREATE",
+        previousData: null,
+        newData: profile,
+        changeSummary: `Creado perfil de creador @${profile.handle} (${profile.displayName}) con plataforma ${profile.primaryPlatform}${normalizedUserId ? ` vinculado a usuario ${normalizedUserId}` : " como perfil independiente"}.`
+      });
+    } catch (auditErr) {
+      if (auditErr instanceof CreatorAuditUnavailableError) {
+        auditPersisted = false;
+        auditWarning = auditErr.message;
+        console.warn("[Admin Audit]", auditErr.message);
+      } else {
+        throw auditErr;
+      }
+    }
+    res.status(201).json({
+      success: true,
+      data: profile,
+      auditPersisted,
+      ...auditWarning ? { auditWarning } : {},
+      message: auditPersisted ? "Perfil de creador registrado exitosamente" : "Perfil registrado. Aviso: la auditor\xEDa persistente no se guard\xF3 porque creator_audit_logs a\xFAn no existe en PostgreSQL."
     });
-    res.status(201).json({ success: true, data: profile, message: "Perfil de creador registrado exitosamente" });
   } catch (err) {
+    if (err?.code === "23505") {
+      const detail = String(err?.constraint || err?.detail || "").toLowerCase();
+      res.status(409).json({
+        success: false,
+        error: detail.includes("user_id") ? "Esta cuenta de usuario ya est\xE1 vinculada a otro perfil de creador" : `El identificador @${parseResult.data.handle} ya est\xE1 registrado`
+      });
+      return;
+    }
     console.error("[Admin Error] Error registering creator profile:", err);
     res.status(500).json({ success: false, error: "Error interno al registrar perfil de creador" });
   }
@@ -55469,6 +56656,7 @@ adminRouter.put("/creators/:id", async (req, res) => {
     return;
   }
   const repo = getCreatorsRepository();
+  const authRepo = getAuthRepository();
   try {
     const existing = await repo.findCreatorProfileById(req.params.id);
     if (!existing) {
@@ -55482,24 +56670,107 @@ adminRouter.put("/creators/:id", async (req, res) => {
         return;
       }
     }
-    const updatedProfile = await repo.updateCreatorProfile(req.params.id, parseResult.data);
+    const updatePayload = { ...parseResult.data };
+    if (Object.prototype.hasOwnProperty.call(parseResult.data, "userId")) {
+      const normalizedUserId = normalizeUserIdInput(parseResult.data.userId);
+      if (normalizedUserId && normalizedUserId !== existing.userId) {
+        const targetUser = await authRepo.findUserById(normalizedUserId);
+        if (!targetUser) {
+          res.status(400).json({ success: false, error: "La cuenta de usuario seleccionada no existe" });
+          return;
+        }
+        const linkedProfile = await repo.findCreatorProfileByUserId(normalizedUserId);
+        if (linkedProfile && linkedProfile.id !== existing.id) {
+          res.status(409).json({
+            success: false,
+            error: `Esta cuenta de usuario ya est\xE1 vinculada al creador @${linkedProfile.handle}`
+          });
+          return;
+        }
+      }
+      updatePayload.userId = normalizedUserId;
+    }
+    if (Object.prototype.hasOwnProperty.call(parseResult.data, "avatarUrl")) {
+      updatePayload.avatarUrl = parseResult.data.avatarUrl || null;
+    }
+    const updatedProfile = await repo.updateCreatorProfile(req.params.id, updatePayload);
     if (!updatedProfile) {
       res.status(404).json({ success: false, error: "No se pudo actualizar el perfil de creador" });
       return;
     }
-    const isVisibilityOnly = Object.keys(parseResult.data).length === 1 && parseResult.data.isPublic !== void 0;
-    await repo.addCreatorAuditLog({
-      creatorId: updatedProfile.id,
-      creatorHandle: updatedProfile.handle,
-      adminUserId: req.user.userId,
-      adminName: req.user.name,
-      action: isVisibilityOnly ? "VISIBILITY_CHANGE" : "UPDATE",
-      previousData: existing,
-      newData: updatedProfile,
-      changeSummary: isVisibilityOnly ? `Cambiado estado de visibilidad a ${parseResult.data.isPublic ? "P\xDABLICO" : "OCULTO"} para @${updatedProfile.handle}.` : `Actualizado perfil de creador @${updatedProfile.handle} (${Object.keys(parseResult.data).join(", ")}).`
+    let avatarCleanup = {
+      attempted: false,
+      deleted: false
+    };
+    const previousAvatar = existing.avatarUrl?.trim() || null;
+    const nextAvatar = updatedProfile.avatarUrl?.trim() || null;
+    if (previousAvatar && previousAvatar !== nextAvatar) {
+      const allProfiles = await repo.listAllCreators();
+      const stillReferenced = allProfiles.some(
+        (c) => c.id !== updatedProfile.id && (c.avatarUrl?.trim() || null) === previousAvatar
+      );
+      if (stillReferenced) {
+        avatarCleanup = {
+          attempted: false,
+          deleted: false,
+          reason: "La imagen sigue referenciada por otro perfil de creador"
+        };
+      } else {
+        const deleted = await deleteAvatar(previousAvatar);
+        avatarCleanup = {
+          attempted: true,
+          deleted,
+          reason: deleted ? void 0 : "La imagen anterior era externa o no pertenec\xEDa al prefijo gestionado avatars/"
+        };
+      }
+    }
+    const changedKeys = Object.keys(updatePayload).filter(
+      (k) => updatePayload[k] !== void 0 && existing[k] !== updatePayload[k]
+    );
+    const { action, summary } = buildCreatorChangeSummary(
+      existing,
+      updatedProfile,
+      changedKeys.length > 0 ? changedKeys : Object.keys(updatePayload)
+    );
+    let auditPersisted = true;
+    let auditWarning;
+    try {
+      await repo.addCreatorAuditLog({
+        creatorId: updatedProfile.id,
+        creatorHandle: updatedProfile.handle,
+        adminUserId: req.user.userId,
+        adminName: req.user.name,
+        action,
+        previousData: existing,
+        newData: updatedProfile,
+        changeSummary: summary
+      });
+    } catch (auditErr) {
+      if (auditErr instanceof CreatorAuditUnavailableError) {
+        auditPersisted = false;
+        auditWarning = auditErr.message;
+        console.warn("[Admin Audit]", auditErr.message);
+      } else {
+        throw auditErr;
+      }
+    }
+    res.json({
+      success: true,
+      data: updatedProfile,
+      avatarCleanup,
+      auditPersisted,
+      ...auditWarning ? { auditWarning } : {},
+      message: auditPersisted ? "Perfil de creador actualizado exitosamente" : "Perfil actualizado. Aviso: la auditor\xEDa persistente no se guard\xF3 porque creator_audit_logs a\xFAn no existe en PostgreSQL."
     });
-    res.json({ success: true, data: updatedProfile, message: "Perfil de creador actualizado exitosamente" });
   } catch (err) {
+    if (err?.code === "23505") {
+      const detail = String(err?.constraint || err?.detail || "").toLowerCase();
+      res.status(409).json({
+        success: false,
+        error: detail.includes("user_id") ? "Esta cuenta de usuario ya est\xE1 vinculada a otro perfil de creador" : "El identificador @handle ya est\xE1 registrado por otro creador"
+      });
+      return;
+    }
     console.error("[Admin Error] Error updating creator profile:", err);
     res.status(500).json({ success: false, error: "Error interno al actualizar perfil de creador" });
   }
@@ -55510,8 +56781,143 @@ adminRouter.get("/creators/:id/history", async (req, res) => {
     const logs = await repo.getCreatorAuditLogs(req.params.id, 50);
     res.json({ success: true, data: logs, creatorId: req.params.id });
   } catch (err) {
+    if (err instanceof CreatorAuditUnavailableError) {
+      res.status(503).json({
+        success: false,
+        code: err.code,
+        error: err.message
+      });
+      return;
+    }
     console.error("[Admin Error] Error fetching creator history:", err);
     res.status(500).json({ success: false, error: "Error al consultar historial del creador" });
+  }
+});
+adminRouter.get("/creators/:id/videos", async (req, res) => {
+  try {
+    const repo = getCreatorsRepository();
+    const creator = await repo.findCreatorProfileById(req.params.id);
+    if (!creator) {
+      res.status(404).json({ success: false, error: "Perfil de creador no encontrado" });
+      return;
+    }
+    const videos = await repo.listSubmissionsByCreatorProfileId(creator.id);
+    const approvedCount = videos.filter((v) => v.status === "APPROVED").length;
+    res.json({
+      success: true,
+      data: videos,
+      creatorId: creator.id,
+      total: videos.length,
+      approvedCount
+    });
+  } catch (err) {
+    console.error("[Admin Error] Error listing creator videos:", err);
+    res.status(500).json({ success: false, error: "Error al consultar los videos asociados al creador" });
+  }
+});
+adminRouter.post("/creators/:id/videos/:videoId/link", async (req, res) => {
+  if (!req.user) {
+    res.status(401).json({ success: false, error: "No autorizado" });
+    return;
+  }
+  try {
+    const repo = getCreatorsRepository();
+    const creator = await repo.findCreatorProfileById(req.params.id);
+    if (!creator) {
+      res.status(404).json({ success: false, error: "Perfil de creador no encontrado" });
+      return;
+    }
+    const video = await repo.findSubmissionById(req.params.videoId);
+    if (!video) {
+      res.status(404).json({ success: false, error: "Video no encontrado" });
+      return;
+    }
+    if (video.creatorProfileId === creator.id) {
+      res.status(409).json({ success: false, error: "Este video ya est\xE1 vinculado a este creador" });
+      return;
+    }
+    if (video.creatorProfileId) {
+      res.status(409).json({
+        success: false,
+        error: "Este video ya est\xE1 vinculado a otro perfil de creador. Desvinc\xFAlalo primero antes de reasignarlo."
+      });
+      return;
+    }
+    const auditPayload = {
+      adminUserId: req.user.userId,
+      adminName: req.user.name,
+      action: "UPDATE",
+      previousStatus: video.status,
+      newStatus: video.status,
+      reason: `Vinculaci\xF3n manual al creador @${creator.handle}`,
+      internalNotes: `Video vinculado manualmente desde el directorio de creadores por ${req.user.name}.`,
+      changedFields: ["creatorProfileId"]
+    };
+    const updatedVideo = await repo.updateSubmission(
+      video.id,
+      { creatorProfileId: creator.id },
+      void 0,
+      void 0,
+      auditPayload
+    );
+    const updatedCreator = await repo.findCreatorProfileById(creator.id);
+    res.json({
+      success: true,
+      data: { video: updatedVideo, creator: updatedCreator },
+      message: `Video vinculado manualmente a @${creator.handle}.`
+    });
+  } catch (err) {
+    console.error("[Admin Error] Error manually linking video to creator:", err);
+    res.status(500).json({ success: false, error: "Error interno al vincular el video al creador" });
+  }
+});
+adminRouter.delete("/creators/:id/videos/:videoId/link", async (req, res) => {
+  if (!req.user) {
+    res.status(401).json({ success: false, error: "No autorizado" });
+    return;
+  }
+  try {
+    const repo = getCreatorsRepository();
+    const creator = await repo.findCreatorProfileById(req.params.id);
+    if (!creator) {
+      res.status(404).json({ success: false, error: "Perfil de creador no encontrado" });
+      return;
+    }
+    const video = await repo.findSubmissionById(req.params.videoId);
+    if (!video) {
+      res.status(404).json({ success: false, error: "Video no encontrado" });
+      return;
+    }
+    if (video.creatorProfileId !== creator.id) {
+      res.status(400).json({ success: false, error: "Este video no est\xE1 vinculado a este creador" });
+      return;
+    }
+    const auditPayload = {
+      adminUserId: req.user.userId,
+      adminName: req.user.name,
+      action: "UPDATE",
+      previousStatus: video.status,
+      newStatus: video.status,
+      reason: `Desvinculaci\xF3n manual del creador @${creator.handle}`,
+      internalNotes: `Video desvinculado manualmente desde el directorio de creadores por ${req.user.name}. El video se conserva intacto como externo.`,
+      changedFields: ["creatorProfileId"]
+    };
+    const updatedVideo = await repo.updateSubmission(
+      video.id,
+      { creatorProfileId: null },
+      void 0,
+      void 0,
+      auditPayload
+    );
+    const updatedCreator = await repo.findCreatorProfileById(creator.id);
+    res.json({
+      success: true,
+      data: { video: updatedVideo, creator: updatedCreator },
+      message: `Video desvinculado de @${creator.handle}. El registro del video se conserva intacto.`
+    });
+  } catch (err) {
+    console.error("[Admin Error] Error manually unlinking video from creator:", err);
+    res.status(500).json({ success: false, error: "Error interno al desvincular el video del creador" });
   }
 });
 adminRouter.get("/users", async (_req, res) => {
@@ -55591,6 +56997,97 @@ adminRouter.delete("/uploads/avatar", async (req, res) => {
   } catch (err) {
     console.error("[Admin Error] Error deleting avatar:", err);
     res.status(500).json({ success: false, error: "Error al eliminar imagen" });
+  }
+});
+adminRouter.post(
+  "/uploads/place-image",
+  express.raw({ type: ["image/jpeg", "image/png", "image/webp", "application/octet-stream"], limit: "6mb" }),
+  express.json({ limit: "8mb" }),
+  async (req, res) => {
+    try {
+      let fileBuffer = null;
+      let filename = "place.jpg";
+      let mimeType = "image/jpeg";
+      if (Buffer.isBuffer(req.body) && req.body.length > 0) {
+        fileBuffer = req.body;
+        const rawFilename = req.headers["x-filename"];
+        if (rawFilename) {
+          try {
+            filename = decodeURIComponent(rawFilename);
+          } catch {
+            filename = rawFilename;
+          }
+        }
+        mimeType = req.headers["content-type"] || "image/jpeg";
+      } else if (req.body && typeof req.body.imageBase64 === "string") {
+        const cleanBase64 = req.body.imageBase64.replace(/^data:image\/[a-zA-Z0-9+.-]+;base64,/, "");
+        fileBuffer = Buffer.from(cleanBase64, "base64");
+        filename = typeof req.body.filename === "string" ? req.body.filename : "place.jpg";
+        mimeType = typeof req.body.mimeType === "string" ? req.body.mimeType : "image/jpeg";
+      }
+      if (!fileBuffer || fileBuffer.length === 0) {
+        res.status(400).json({ success: false, error: "No se recibi\xF3 ning\xFAn archivo de imagen para cargar" });
+        return;
+      }
+      if (fileBuffer.length > MAX_IMAGE_SIZE_BYTES) {
+        res.status(400).json({
+          success: false,
+          error: `El tama\xF1o del archivo (${(fileBuffer.length / (1024 * 1024)).toFixed(2)} MB) excede el l\xEDmite m\xE1ximo permitido de 5 MB`
+        });
+        return;
+      }
+      const result = await uploadPlaceImage(fileBuffer, filename, mimeType);
+      res.status(201).json({
+        success: true,
+        data: result,
+        message: "Fotograf\xEDa del lugar tur\xEDstico cargada exitosamente"
+      });
+    } catch (err) {
+      console.error("[Admin Error] Error uploading place image:", err instanceof Error ? err.message : err);
+      res.status(400).json({
+        success: false,
+        error: err instanceof Error ? err.message : "Error al procesar la imagen del lugar"
+      });
+    }
+  }
+);
+adminRouter.delete("/uploads/place-image", async (req, res) => {
+  const rawUrl = typeof req.body?.url === "string" ? req.body.url.trim() : "";
+  const rawKey = typeof req.body?.key === "string" ? req.body.key.trim() : "";
+  const targetRef = rawKey || rawUrl;
+  if (!targetRef) {
+    res.status(400).json({ success: false, error: "URL o clave de almacenamiento requerida para eliminar la imagen" });
+    return;
+  }
+  const resolved = resolvePlaceImageDeletionTarget(targetRef);
+  if (!resolved) {
+    res.status(400).json({
+      success: false,
+      error: "Solo se permite eliminar objetos pertenecientes al prefijo places/ del almacenamiento autorizado."
+    });
+    return;
+  }
+  try {
+    const placeRepo = getPlaceRepository();
+    if (typeof placeRepo.isImageUrlInUse === "function") {
+      const checkCandidates = [resolved.key];
+      if (rawUrl) checkCandidates.push(rawUrl);
+      for (const candidate of checkCandidates) {
+        const inUse = await placeRepo.isImageUrlInUse(candidate);
+        if (inUse) {
+          res.status(409).json({
+            success: false,
+            error: "La imagen sigue asociada a uno o m\xE1s lugares tur\xEDsticos y no puede eliminarse."
+          });
+          return;
+        }
+      }
+    }
+    const deleted = await deletePlaceImage(targetRef);
+    res.json({ success: true, deleted, key: resolved.key });
+  } catch (err) {
+    console.error("[Admin Error] Error deleting place image:", err instanceof Error ? err.message : err);
+    res.status(500).json({ success: false, error: "Error al eliminar imagen del lugar" });
   }
 });
 
@@ -56056,13 +57553,45 @@ function getAllowedImageSources() {
   ];
   const publicUrl = process.env.R2_PUBLIC_URL?.trim();
   if (publicUrl) {
-    const parsedUrl = new URL(publicUrl);
-    if (parsedUrl.protocol !== "https:" || parsedUrl.username || parsedUrl.password) {
-      throw new Error("R2_PUBLIC_URL debe ser una URL HTTPS v\xE1lida sin credenciales.");
+    try {
+      const parsedUrl = new URL(publicUrl);
+      if (parsedUrl.protocol !== "https:" || parsedUrl.username || parsedUrl.password) {
+        console.warn("[LibertadGO] Ignoring R2_PUBLIC_URL in CSP img-src: must be a valid HTTPS URL without credentials.");
+      } else {
+        sources.push(parsedUrl.origin);
+      }
+    } catch {
+      console.warn("[LibertadGO] Ignoring invalid R2_PUBLIC_URL in CSP img-src.");
     }
-    sources.push(parsedUrl.origin);
   }
   return sources;
+}
+function getFrameAncestorsPolicy() {
+  const rawCsp = process.env.CSP_HEADER_VALUE;
+  if (!rawCsp) {
+    return { frameAncestors: ["'none'"], disableFrameguard: false };
+  }
+  const match = rawCsp.match(/(?:^|;)\s*frame-ancestors\s+([^;]+)/i);
+  if (!match?.[1]) {
+    return { frameAncestors: ["'none'"], disableFrameguard: false };
+  }
+  const allowed = match[1].trim().split(/\s+/).filter((token) => {
+    if (token === "'self'" || token === "'none'") return true;
+    try {
+      const parsed = new URL(token);
+      return parsed.protocol === "https:" && !parsed.username && !parsed.password;
+    } catch {
+      return false;
+    }
+  });
+  if (allowed.length === 0) {
+    return { frameAncestors: ["'none'"], disableFrameguard: false };
+  }
+  const hasExternalOrigin = allowed.some((token) => token.startsWith("https://"));
+  return {
+    frameAncestors: allowed,
+    disableFrameguard: hasExternalOrigin
+  };
 }
 function registerGracefulShutdown(server) {
   const shutdown = async (signal) => {
@@ -56106,7 +57635,9 @@ async function startServer() {
   const app = express2();
   app.disable("x-powered-by");
   app.set("trust proxy", 1);
+  const framePolicy = getFrameAncestorsPolicy();
   app.use(helmet({
+    frameguard: framePolicy.disableFrameguard ? false : { action: "sameorigin" },
     contentSecurityPolicy: {
       directives: {
         defaultSrc: ["'self'"],
@@ -56126,7 +57657,7 @@ async function startServer() {
         workerSrc: ["'self'", "blob:"],
         // maplibre-gl
         styleSrc: ["'self'", "'unsafe-inline'"],
-        frameAncestors: ["'none'"]
+        frameAncestors: framePolicy.frameAncestors
       }
     },
     hsts: { maxAge: 31536e3, includeSubDomains: true }
@@ -56151,10 +57682,21 @@ async function startServer() {
       cliHost = arg.split("=")[1];
     }
   }
-  const PORT = cliPort && !isNaN(cliPort) ? cliPort : process.env.NODE_ENV === "production" && process.env.PORT ? Number(process.env.PORT) : 3e3;
+  const hasCliPort = cliPort !== null && !Number.isNaN(cliPort) && cliPort > 0;
+  const envPort = process.env.PORT ? Number(process.env.PORT) : NaN;
+  const useEnvPort = !hasCliPort && process.env.NODE_ENV === "production" && !Number.isNaN(envPort) && envPort > 0;
+  const PORT = hasCliPort ? cliPort : useEnvPort ? envPort : 3e3;
+  const portSource = hasCliPort ? "cli(--port)" : useEnvPort ? "env(PORT)" : "default(3000)";
   const HOST = cliHost || "0.0.0.0";
   const distPath = path2.resolve(__dirname2, "dist");
-  const isProduction2 = process.env.NODE_ENV === "production" && fs2.existsSync(path2.join(distPath, "index.html"));
+  const hasDistIndex = fs2.existsSync(path2.join(distPath, "index.html"));
+  const isProduction2 = process.env.NODE_ENV === "production" && hasDistIndex;
+  console.log(
+    `[LibertadGO] Starting server (node=${process.version}, mode=${isProduction2 ? "production" : "development"}, host=${HOST}, port=${PORT}, portSource=${portSource}, distIndex=${hasDistIndex})`
+  );
+  console.log(
+    `[LibertadGO] Config presence: DATABASE_URL=${Boolean(process.env.DATABASE_URL?.trim())}, SESSION_SECRET=${Boolean(process.env.SESSION_SECRET?.trim())}, ADMIN_INITIAL_EMAIL=${Boolean(process.env.ADMIN_INITIAL_EMAIL?.trim())}, CSP_FRAME_OVERRIDE=${framePolicy.disableFrameguard}`
+  );
   let configError = null;
   try {
     validateSecurityConfig();
@@ -56224,7 +57766,8 @@ async function startServer() {
     const vite = await createViteServer({
       server: {
         middlewareMode: true,
-        hmr: false
+        hmr: false,
+        ws: false
       },
       appType: "spa"
     });
@@ -56252,6 +57795,10 @@ async function startServer() {
   });
   process.on("unhandledRejection", (reason) => {
     console.warn("[LibertadGO Warning] Unhandled Rejection:", reason);
+  });
+  process.on("uncaughtException", (err) => {
+    console.error("[LibertadGO Fatal] Uncaught Exception:", err?.message || err);
+    process.exit(1);
   });
   registerGracefulShutdown(server);
 }

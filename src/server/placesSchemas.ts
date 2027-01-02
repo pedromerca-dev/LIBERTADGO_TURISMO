@@ -7,6 +7,7 @@ import {
   PLACE_STATUSES,
   PLACE_VERIFICATION_LEVELS,
   isValidLocalityId,
+  isValidPlaceImageUrl,
   normalizeOptionalNumber,
   normalizeOptionalString,
 } from '../utils/placeValidation.ts';
@@ -48,7 +49,15 @@ export const PlaceCoordinatesSchema = z
   });
 export const PlaceImageSchema = z.object({
   id: optionalText('El identificador de la imagen', 200),
-  url: z.string({ message: 'La URL de la imagen es obligatoria' }).trim().url('La URL de la imagen no es válida'),
+  url: z
+    .string({ message: 'La URL de la imagen es obligatoria' })
+    .trim()
+    .min(1, 'La URL de la imagen es obligatoria')
+    .max(2048, 'La URL de la imagen es demasiado larga')
+    .refine(
+      isValidPlaceImageUrl,
+      'La URL de la imagen no es válida. Usa una URL http(s) o una ruta local segura (/images/places/... o /uploads/places/...).'
+    ),
   caption: optionalText('El pie de foto', 500),
   author: optionalText('El autor de la imagen', 200),
   license: optionalText('La licencia de la imagen', 200),

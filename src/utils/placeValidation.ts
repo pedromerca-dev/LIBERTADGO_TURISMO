@@ -107,13 +107,47 @@ export function isValidEmail(value: string): boolean {
   return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(value.trim());
 }
 
+export const PLACE_IMAGE_LOCAL_PREFIXES = ['/images/places/', '/uploads/places/'] as const;
+
+const PLACE_IMAGE_MAX_URL_LENGTH = 2048;
+const PLACE_IMAGE_SAFE_FILENAME_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]*\.(?:webp|jpe?g|png|gif|avif)$/i;
+// eslint-disable-next-line no-control-regex
+const CONTROL_OR_WHITESPACE_RE = /[\u0000-\u001F\u007F\s]/;
+
 export function isValidHttpUrl(value: string): boolean {
+  const trimmed = value.trim();
+  if (!trimmed || trimmed.length > PLACE_IMAGE_MAX_URL_LENGTH) return false;
+  if (CONTROL_OR_WHITESPACE_RE.test(trimmed)) return false;
   try {
-    const parsed = new URL(value.trim());
+    const parsed = new URL(trimmed);
     return parsed.protocol === 'http:' || parsed.protocol === 'https:';
   } catch {
     return false;
   }
+}
+
+export function isSafeLocalPlaceImagePath(value: string): boolean {
+  const trimmed = value.trim();
+  if (!trimmed || trimmed.length > PLACE_IMAGE_MAX_URL_LENGTH) return false;
+  if (CONTROL_OR_WHITESPACE_RE.test(trimmed)) return false;
+  if (trimmed.startsWith('//') || trimmed.includes('\\')) return false;
+  if (trimmed.includes('..') || trimmed.includes('?') || trimmed.includes('#')) return false;
+  // Reject percent-encoded traversal/separators/null bytes (e.g. %2e, %2f, %5c, %00)
+  if (/%[0-9a-f]{2}/i.test(trimmed)) return false;
+
+  const matchedPrefix = PLACE_IMAGE_LOCAL_PREFIXES.find((prefix) => trimmed.startsWith(prefix));
+  if (!matchedPrefix) return false;
+
+  const filename = trimmed.slice(matchedPrefix.length);
+  if (!filename || filename.includes('/')) return false;
+  return PLACE_IMAGE_SAFE_FILENAME_RE.test(filename);
+}
+
+export function isValidPlaceImageUrl(value: string): boolean {
+  if (typeof value !== 'string') return false;
+  const trimmed = value.trim();
+  if (!trimmed || trimmed.length > PLACE_IMAGE_MAX_URL_LENGTH) return false;
+  return isValidHttpUrl(trimmed) || isSafeLocalPlaceImagePath(trimmed);
 }
 
 export interface PlaceValidationIssue {
@@ -277,7 +311,7 @@ export function validateAndBuildPlacePayload(input: PlaceFormInput): {
       const img = input.images[i];
       const imgUrl = typeof img?.url === 'string' ? img.url.trim() : '';
       if (!imgUrl) continue;
-      if (!isValidHttpUrl(imgUrl)) {
+      if (!isValidPlaceImageUrl(imgUrl)) {
         issues.push({ field: 'images', message: `La imagen #${i + 1} no tiene una URL válida.` });
       } else {
         sanitizedImages.push({

@@ -133,11 +133,16 @@ export function adaptVideoSubmissionToTikTokVideo(
       ? cleanMetricsAvatar
       : undefined;
 
-  const creatorHandle =
-    submission.creatorHandle ||
-    submission.externalCreatorHandle ||
-    submission.externalMetrics?.creatorHandle ||
-    undefined;
+  const rawHandleFromUrl = submission.videoUrl?.match(/\/@([a-zA-Z0-9_.-]+)/)?.[1];
+  const rawCreatorHandle =
+    submission.creatorHandle?.trim() ||
+    submission.externalCreatorHandle?.trim() ||
+    submission.externalMetrics?.creatorHandle?.trim() ||
+    rawHandleFromUrl?.trim() ||
+    '';
+  const creatorHandle = rawCreatorHandle
+    ? rawCreatorHandle.replace(/^@+/, '')
+    : undefined;
 
   const tiktokFollowers =
     typeof submission.tiktokFollowers === 'number'

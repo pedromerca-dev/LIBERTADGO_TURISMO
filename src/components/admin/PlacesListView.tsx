@@ -16,11 +16,15 @@ import {
   ChevronRight,
   MoreVertical,
   History,
+  EyeOff,
+  RotateCcw,
 } from 'lucide-react';
 import { AdminPlaceRecord, PlaceStatus } from '../../types/adminCatalog.ts';
 import { PlaceCategory } from '../../types/catalog.ts';
 import { LA_LIBERTAD_LOCALITIES } from '../../types/geo.ts';
 import { useAuth } from '../../context/AuthContext.tsx';
+import { ConfirmationModal } from './ConfirmationModal.tsx';
+import { useAdminToast, formatAdminErrorMessage } from './AdminToastContext.tsx';
 
 interface PlacesListViewProps {
   onEditPlace: (place: AdminPlaceRecord) => void;
@@ -36,13 +40,21 @@ export const PlacesListView: React.FC<PlacesListViewProps> = ({
   refreshKey,
 }) => {
   const { token } = useAuth();
+  const { showSuccess, showError } = useAdminToast();
   const [places, setPlaces] = useState<AdminPlaceRecord[]>([]);
   const [total, setTotal] = useState(0);
   const [page, setPage] = useState(1);
   const [totalPages, setTotalPages] = useState(1);
   const [isLoading, setIsLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
-  const [actionNotice, setActionNotice] = useState<{ type: 'success' | 'error'; message: string } | null>(null);
+  const [pendingStatusChange, setPendingStatusChange] = useState<{
+    placeId: string;
+    placeName: string;
+    currentStatus: PlaceStatus;
+    newStatus: PlaceStatus;
+    actionKind: 'hide' | 'restore' | 'status';
+  } | null>(null);
+  const [isUpdatingStatus, setIsUpdatingStatus] = useState(false);
 
   // Filters
   const [search, setSearch] = useState('');
@@ -111,10 +123,39 @@ export const PlacesListView: React.FC<PlacesListViewProps> = ({
     }
   };
 
-  const handleQuickStatusChange = async (
-    placeId: string,
-    newStatus: PlaceStatus
+  const STATUS_LABELS: Record<PlaceStatus, string> = {
+    PUBLISHED: 'PUBLICADO',
+    DRAFT: 'BORRADOR',
+    FLAGGED: 'OBSERVADO',
+    ARCHIVED: 'ARCHIVADO',
+  };
+
+  const requestQuickStatusChange = (
+    place: AdminPlaceRecord,
+    newStatus: PlaceStatus,
+    explicitAction?: 'hide' | 'restore'
   ) => {
+    if (place.status === newStatus || isUpdatingStatus) return;
+    const actionKind: 'hide' | 'restore' | 'status' =
+      explicitAction ??
+      (newStatus === 'ARCHIVED'
+        ? 'hide'
+        : place.status === 'ARCHIVED' && newStatus === 'PUBLISHED'
+        ? 'restore'
+        : 'status');
+    setPendingStatusChange({
+      placeId: place.id,
+      placeName: place.name,
+      currentStatus: place.status,
+      newStatus,
+      actionKind,
+    });
+  };
+
+  const executeConfirmedStatusChange = async () => {
+    if (!pendingStatusChange || isUpdatingStatus) return;
+    const { placeId, placeName, newStatus, actionKind } = pendingStatusChange;
+    setIsUpdatingStatus(true);
     try {
       const headers: Record<string, string> = {
         'Content-Type': 'application/json',
@@ -123,13 +164,20 @@ export const PlacesListView: React.FC<PlacesListViewProps> = ({
         headers['Authorization'] = `Bearer ${token}`;
       }
 
+      const reason =
+        actionKind === 'hide'
+          ? 'Ocultado desde el panel administrativo'
+          : actionKind === 'restore'
+          ? 'Restaurado desde el panel administrativo'
+          : `Cambio rápido desde la tabla administrativa a ${newStatus}`;
+
       const res = await fetch(`/api/admin/places/${placeId}/status`, {
         method: 'PATCH',
         credentials: 'include',
         headers,
         body: JSON.stringify({
           status: newStatus,
-          reason: `Cambio rápido desde la tabla administrativa a ${newStatus}`,
+          reason,
         }),
       });
 
@@ -138,26 +186,41 @@ export const PlacesListView: React.FC<PlacesListViewProps> = ({
         throw new Error(json?.error || 'No se pudo actualizar el estado del lugar.');
       }
 
-      setPlaces((prev) =>
-        prev.map((place) =>
-          place.id === placeId
-            ? { ...place, status: newStatus }
-            : place
-        )
-      );
-      setActionNotice({
-        type: 'success',
-        message: json?.message || 'Estado del lugar actualizado correctamente.',
-      });
+      setPendingStatusChange(null);
+
+      if (status !== 'ALL' && status !== newStatus) {
+        if (places.length === 1 && page > 1) {
+          setPage((p) => Math.max(1, p - 1));
+        } else {
+          await fetchPlaces();
+        }
+      } else {
+        setPlaces((prev) =>
+          prev.map((place) =>
+            place.id === placeId
+              ? { ...place, status: newStatus }
+              : place
+          )
+        );
+      }
+
+      if (actionKind === 'hide') {
+        showSuccess('Lugar ocultado correctamente.');
+      } else if (actionKind === 'restore') {
+        showSuccess('Lugar restaurado correctamente.');
+      } else {
+        showSuccess(
+          json?.message || `Estado de "${placeName}" actualizado a ${STATUS_LABELS[newStatus]}.`
+        );
+      }
     } catch (err) {
       console.error('Error al cambiar el estado del lugar:', err);
-      setActionNotice({
-        type: 'error',
-        message:
-          err instanceof Error
-            ? err.message
-            : 'No se pudo actualizar el estado del lugar.',
-      });
+      setPendingStatusChange(null);
+      showError(
+        formatAdminErrorMessage(err, 'No se pudo actualizar el estado del lugar.')
+      );
+    } finally {
+      setIsUpdatingStatus(false);
     }
   };
 
@@ -301,23 +364,6 @@ export const PlacesListView: React.FC<PlacesListViewProps> = ({
         </div>
       </div>
 
-      {actionNotice && (
-        <div
-          className={`p-3 rounded-lg text-xs flex items-center gap-2 border ${
-            actionNotice.type === 'success'
-              ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
-              : 'bg-red-50 border-red-200 text-red-800'
-          }`}
-        >
-          {actionNotice.type === 'success' ? (
-            <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
-          ) : (
-            <AlertTriangle className="w-4 h-4 text-red-600 shrink-0" />
-          )}
-          <span>{actionNotice.message}</span>
-        </div>
-      )}
-
       {/* Main Table */}
       <div className="bg-white rounded-xl border border-slate-200 shadow-2xs overflow-hidden">
         {isLoading ? (
@@ -402,10 +448,11 @@ export const PlacesListView: React.FC<PlacesListViewProps> = ({
                       <td className="py-3 px-4">
                         <select
                           value={place.status}
+                          disabled={isUpdatingStatus}
                           onChange={(e) =>
-                            handleQuickStatusChange(place.id, e.target.value as PlaceStatus)
+                            requestQuickStatusChange(place, e.target.value as PlaceStatus)
                           }
-                          className={`text-[11px] font-semibold px-2 py-1 rounded border focus:outline-none ${
+                          className={`text-[11px] font-semibold px-2 py-1 rounded border focus:outline-none disabled:opacity-60 ${
                             place.status === 'PUBLISHED'
                               ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
                               : place.status === 'DRAFT'
@@ -436,8 +483,35 @@ export const PlacesListView: React.FC<PlacesListViewProps> = ({
 
                       {/* Actions */}
                       <td className="py-3 px-4 text-right">
-                        <div className="inline-flex items-center gap-1.5">
+                        <div className="inline-flex items-center justify-end gap-1.5">
+                          {place.status === 'PUBLISHED' && (
+                            <button
+                              type="button"
+                              disabled={isUpdatingStatus}
+                              onClick={() => requestQuickStatusChange(place, 'ARCHIVED', 'hide')}
+                              title="Ocultar lugar del catálogo y mapa público"
+                              className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium text-amber-800 bg-amber-50 hover:bg-amber-100 border border-amber-200 rounded-md transition-colors cursor-pointer disabled:opacity-50 whitespace-nowrap"
+                            >
+                              <EyeOff className="w-3.5 h-3.5" />
+                              <span className="hidden xl:inline">Ocultar lugar</span>
+                            </button>
+                          )}
+
+                          {place.status === 'ARCHIVED' && (
+                            <button
+                              type="button"
+                              disabled={isUpdatingStatus}
+                              onClick={() => requestQuickStatusChange(place, 'PUBLISHED', 'restore')}
+                              title="Volver a publicar este lugar en el catálogo y mapa público"
+                              className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium text-emerald-800 bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 rounded-md transition-colors cursor-pointer disabled:opacity-50 whitespace-nowrap"
+                            >
+                              <RotateCcw className="w-3.5 h-3.5" />
+                              <span className="hidden xl:inline">Volver a publicar</span>
+                            </button>
+                          )}
+
                           <button
+                            type="button"
                             onClick={() => onEditPlace(place)}
                             title="Editar lugar completo"
                             className="p-1.5 text-slate-500 hover:text-slate-900 hover:bg-slate-100 rounded-md transition-colors cursor-pointer"
@@ -446,6 +520,7 @@ export const PlacesListView: React.FC<PlacesListViewProps> = ({
                           </button>
 
                           <button
+                            type="button"
                             onClick={() => onViewPlaceHistory(place.id, place.name)}
                             title="Ver trazabilidad de auditoría"
                             className="p-1.5 text-slate-500 hover:text-[#E85B49] hover:bg-slate-100 rounded-md transition-colors cursor-pointer"
@@ -487,6 +562,64 @@ export const PlacesListView: React.FC<PlacesListViewProps> = ({
           </div>
         </div>
       </div>
+
+      <ConfirmationModal
+        isOpen={Boolean(pendingStatusChange)}
+        title={
+          pendingStatusChange?.actionKind === 'hide'
+            ? '¿Deseas ocultar este lugar?'
+            : pendingStatusChange?.actionKind === 'restore'
+            ? '¿Deseas volver a publicar este lugar?'
+            : pendingStatusChange?.newStatus === 'PUBLISHED'
+            ? 'Confirmar publicación de lugar'
+            : 'Confirmar cambio de estado'
+        }
+        description={
+          pendingStatusChange?.actionKind === 'hide'
+            ? 'El lugar dejará de aparecer públicamente, pero permanecerá guardado en RiyMo y podrás restaurarlo posteriormente.'
+            : pendingStatusChange?.actionKind === 'restore'
+            ? 'El lugar volverá a mostrarse en el catálogo y en el mapa público, conservando toda su información, imágenes y relaciones.'
+            : pendingStatusChange
+            ? `El estado cambiará de ${STATUS_LABELS[pendingStatusChange.currentStatus]} a ${STATUS_LABELS[pendingStatusChange.newStatus]}.`
+            : ''
+        }
+        operationType={
+          pendingStatusChange?.actionKind === 'hide'
+            ? 'archive'
+            : pendingStatusChange?.newStatus === 'PUBLISHED'
+            ? 'publish'
+            : 'status'
+        }
+        recordName={pendingStatusChange?.placeName}
+        warningNote={
+          pendingStatusChange?.actionKind === 'hide'
+            ? 'No se eliminarán registros, imágenes, historial ni relaciones de este lugar.'
+            : pendingStatusChange?.newStatus === 'FLAGGED'
+            ? 'El lugar quedará marcado como observado para revisión editorial.'
+            : undefined
+        }
+        variant={
+          pendingStatusChange?.actionKind === 'hide' ||
+          pendingStatusChange?.newStatus === 'FLAGGED'
+            ? 'warning'
+            : 'normal'
+        }
+        confirmText={
+          pendingStatusChange?.actionKind === 'hide'
+            ? 'Sí, ocultar lugar'
+            : pendingStatusChange?.actionKind === 'restore'
+            ? 'Sí, volver a publicar'
+            : pendingStatusChange?.newStatus === 'PUBLISHED'
+            ? 'Sí, publicar'
+            : 'Confirmar cambio'
+        }
+        cancelText="Cancelar"
+        isLoading={isUpdatingStatus}
+        onConfirm={executeConfirmedStatusChange}
+        onCancel={() => {
+          if (!isUpdatingStatus) setPendingStatusChange(null);
+        }}
+      />
     </div>
   );
 };

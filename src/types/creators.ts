@@ -107,7 +107,7 @@ export interface VideoPlace {
   createdAt: string;
 }
 
-export type ModerationActionType = 'CREATE' | 'UPDATE' | 'APPROVE' | 'REJECT' | 'OBSERVE' | 'HIDE';
+export type ModerationActionType = 'CREATE' | 'UPDATE' | 'APPROVE' | 'REJECT' | 'OBSERVE' | 'HIDE' | 'RESTORE';
 
 export interface ModerationAuditPayload {
   adminUserId: string;

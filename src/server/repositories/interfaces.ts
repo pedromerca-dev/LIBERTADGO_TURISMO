@@ -28,6 +28,72 @@ export interface VideoFilterOptions {
   limit?: number;
 }
 
+export interface AdminModerationQueueFilters {
+  status?: ModerationStatus | 'ALL';
+  platform?: string;
+  localityId?: string;
+  category?: string;
+  hasCreator?: 'all' | 'linked' | 'external';
+  hasThumbnail?: 'all' | 'with' | 'without';
+  q?: string;
+  page?: number;
+  limit?: number;
+}
+
+export interface AdminModerationQueueResult {
+  videos: VideoSubmission[];
+  total: number;
+  page: number;
+  limit: number;
+  totalPages: number;
+  countsByStatus: Record<ModerationStatus | 'ALL', number>;
+}
+
+export type AdminCreatorSortBy = 'displayName' | 'createdAt' | 'updatedAt' | 'totalApprovedVideos';
+
+export interface AdminCreatorFilters {
+  q?: string;
+  platform?: VideoPlatform | 'ALL';
+  isVerified?: boolean | 'ALL';
+  isPublic?: boolean | 'ALL';
+  hasAvatar?: 'all' | 'with' | 'without';
+  hasUserLink?: 'all' | 'linked' | 'independent';
+  hasApprovedVideos?: 'all' | 'with' | 'without';
+  sortBy?: AdminCreatorSortBy;
+  sortOrder?: 'asc' | 'desc';
+  page?: number;
+  limit?: number;
+}
+
+export interface AdminCreatorSummary {
+  total: number;
+  publicCount: number;
+  hiddenCount: number;
+  verifiedCount: number;
+  linkedUserCount: number;
+  withApprovedVideosCount: number;
+  withoutAvatarCount: number;
+}
+
+export interface AdminCreatorsQueryResult {
+  creators: CreatorProfile[];
+  total: number;
+  page: number;
+  limit: number;
+  totalPages: number;
+  summary: AdminCreatorSummary;
+}
+
+export class CreatorAuditUnavailableError extends Error {
+  public readonly code = 'AUDIT_TABLE_MISSING';
+  constructor(
+    message = 'La tabla persistente de auditoría (creator_audit_logs) no está disponible en PostgreSQL. Confirma la migración 0008_creator_audit_logs.sql en Neon.'
+  ) {
+    super(message);
+    this.name = 'CreatorAuditUnavailableError';
+  }
+}
+
 export interface AdminMetrics {
   totalSubmissions: number;
   pendingCount: number;
@@ -117,6 +183,7 @@ export interface ICreatorsRepository {
     creatorProfileId: string
   ): Promise<VideoSubmission[]>;
   listModerationQueue(status?: ModerationStatus): Promise<VideoSubmission[]>;
+  queryModerationQueue(filters?: AdminModerationQueueFilters): Promise<AdminModerationQueueResult>;
 
   // Moderation & Audit
   addModerationLog(log: {
@@ -224,6 +291,7 @@ saveCreatorProfile(data: {
 
   listPublicCreators(): Promise<CreatorProfile[]>;
   listAllCreators(): Promise<CreatorProfile[]>;
+  queryAdminCreators(filters?: AdminCreatorFilters): Promise<AdminCreatorsQueryResult>;
 
 
   // Metrics & Engagement

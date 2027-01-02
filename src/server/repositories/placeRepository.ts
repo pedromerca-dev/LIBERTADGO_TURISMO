@@ -33,6 +33,7 @@ export interface PublicPlacePage {
 export interface IPlaceRepository {
   listPlaces(filters?: PlaceAdminFilters): Promise<{ places: AdminPlaceRecord[]; total: number; page: number; totalPages: number }>;
   getPlaceById(id: string): Promise<AdminPlaceRecord | null>;
+  getPlacesByIds?(ids: string[]): Promise<AdminPlaceRecord[]>;
   getPlaceBySlug(slug: string): Promise<AdminPlaceRecord | null>;
   createPlace(data: Partial<AdminPlaceRecord>, adminUserId: string, adminName: string): Promise<AdminPlaceRecord>;
   updatePlace(id: string, data: Partial<AdminPlaceRecord>, adminUserId: string, adminName: string, summary?: string): Promise<AdminPlaceRecord | null>;
@@ -47,6 +48,7 @@ export interface IPlaceRepository {
   getDashboardMetrics(): Promise<AdminDashboardMetrics>;
   getPublicPlaces(filters?: PublicPlaceFilters): Promise<Place[]>;
   getPublicPlacesPage(filters: PublicPlaceFilters | undefined, page: number, limit: number): Promise<PublicPlacePage>;
+  isImageUrlInUse?(urlOrKey: string): Promise<boolean>;
   testConnection?(): Promise<void>;
 }
 
@@ -236,6 +238,19 @@ export class PlaceRepository implements IPlaceRepository {
 
   public async getPlaceById(id: string): Promise<AdminPlaceRecord | null> {
     return this.places.get(id) || null;
+  }
+
+  public async getPlacesByIds(ids: string[]): Promise<AdminPlaceRecord[]> {
+    const result: AdminPlaceRecord[] = [];
+    const seen = new Set<string>();
+    for (const rawId of ids) {
+      const id = rawId.trim();
+      if (!id || seen.has(id)) continue;
+      seen.add(id);
+      const place = this.places.get(id);
+      if (place) result.push(place);
+    }
+    return result;
   }
 
   public async getPlaceBySlug(slug: string): Promise<AdminPlaceRecord | null> {
@@ -772,6 +787,20 @@ export class PlaceRepository implements IPlaceRepository {
       total: places.length,
     };
   }
+
+  public async isImageUrlInUse(urlOrKey: string): Promise<boolean> {
+    const needle = urlOrKey.trim();
+    if (!needle) return false;
+    const suffix = needle.startsWith('places/') ? `/${needle}` : null;
+    for (const place of this.places.values()) {
+      for (const img of place.images || []) {
+        if (img.url === needle || (suffix && img.url.endsWith(suffix))) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
 }
 
 let placeRepositoryInstance: IPlaceRepository | null = null;
@@ -794,4 +823,64 @@ export function setPlaceRepositoryInstance(repo: IPlaceRepository | null): void 
 
 export function resetPlaceRepositoryForTesting(): void {
   placeRepositoryInstance = new PlaceRepository();
+}
+
+export async function getPlacesByIdsMap(placeIds: string[]): Promise<Map<string, AdminPlaceRecord>> {
+  const uniqueIds = Array.from(new Set(placeIds.map((id) => id.trim()).filter(Boolean)));
+  const map = new Map<string, AdminPlaceRecord>();
+  if (uniqueIds.length === 0) return map;
+
+  const repo = getPlaceRepository();
+  const places = repo.getPlacesByIds
+    ? await repo.getPlacesByIds(uniqueIds)
+    : (await Promise.all(uniqueIds.map((id) => repo.getPlaceById(id)))).filter(
+        (p): p is AdminPlaceRecord => p !== null
+      );
+
+  for (const place of places) {
+    map.set(place.id, place);
+  }
+  return map;
+}
+
+export interface PlaceAssociationValidationResult {
+  uniqueIds: string[];
+  missingIds: string[];
+  unpublishedIds: string[];
+}
+
+export async function validatePlaceIdsForAssociation(
+  placeIds: string[],
+  existingAllowedIds?: Set<string>
+): Promise<PlaceAssociationValidationResult> {
+  const uniqueIds = Array.from(new Set(placeIds));
+  if (uniqueIds.length === 0) {
+    return { uniqueIds: [], missingIds: [], unpublishedIds: [] };
+  }
+
+  const placesMap = await getPlacesByIdsMap(uniqueIds);
+  const missingIds: string[] = [];
+  const unpublishedIds: string[] = [];
+
+  for (const id of uniqueIds) {
+    const place = placesMap.get(id);
+    if (!place) {
+      missingIds.push(id);
+    } else if (place.status !== 'PUBLISHED' && !existingAllowedIds?.has(id)) {
+      unpublishedIds.push(id);
+    }
+  }
+
+  return { uniqueIds, missingIds, unpublishedIds };
+}
+
+export function formatPlaceValidationError(result: PlaceAssociationValidationResult): string | null {
+  const parts: string[] = [];
+  if (result.missingIds.length > 0) {
+    parts.push(`Los siguientes lugares no existen en el catálogo turístico: ${result.missingIds.join(', ')}`);
+  }
+  if (result.unpublishedIds.length > 0) {
+    parts.push(`Los siguientes lugares no están publicados y no pueden asociarse: ${result.unpublishedIds.join(', ')}`);
+  }
+  return parts.length > 0 ? parts.join('. ') : null;
 }

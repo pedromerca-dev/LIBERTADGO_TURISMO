@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo, useRef, useCallback } from 'react';
+import React, { useState, useEffect, useRef, useCallback } from 'react';
 import {
   X,
   Video,
@@ -15,15 +15,52 @@ import {
   UserPlus,
   Loader2,
   Sparkles,
+  RefreshCw,
+  ImageOff,
+  Trash2,
+  Info,
 } from 'lucide-react';
 import { useAuth } from '../../context/AuthContext.tsx';
 import { VideoSubmission, CreatorProfile, VideoContentType, ModerationStatus, VideoPlatform } from '../../types/creators.ts';
 import { Place } from '../../types/catalog.ts';
-import { INITIAL_PLACES } from '../../data/initialPlaces.ts';
 import { LA_LIBERTAD_LOCALITIES } from '../../types/geo.ts';
 import { parseAndValidateVideoUrl } from '../../utils/videoUrlParser.ts';
 import { VideoPreviewCard } from './VideoPreviewCard.tsx';
-import { VideoPreviewData, PreviewState } from '../../server/oembedService.ts';
+import type { VideoPreviewData, PreviewState } from '../../server/oembedService.ts';
+import { ConfirmationModal } from './ConfirmationModal.tsx';
+import { useAdminToast, formatAdminErrorMessage } from './AdminToastContext.tsx';
+
+type ManualEditableField =
+  | 'title'
+  | 'description'
+  | 'thumbnailUrl'
+  | 'externalCreatorHandle'
+  | 'externalCreatorDisplayName';
+
+const EMPTY_MANUAL_EDITS: Record<ManualEditableField, boolean> = {
+  title: false,
+  description: false,
+  thumbnailUrl: false,
+  externalCreatorHandle: false,
+  externalCreatorDisplayName: false,
+};
+
+function isSafeHttpsImageUrl(raw?: string | null): boolean {
+  if (!raw || !raw.trim()) return false;
+  try {
+    const parsed = new URL(raw.trim());
+    return parsed.protocol === 'https:';
+  } catch {
+    return false;
+  }
+}
+
+function getPlatformDisplayName(platform?: string): string {
+  if (platform === 'youtube') return 'YouTube';
+  if (platform === 'instagram') return 'Instagram';
+  if (platform === 'tiktok') return 'TikTok';
+  return 'la plataforma';
+}
 
 interface VideoEditorModalProps {
   isOpen: boolean;
@@ -91,10 +128,21 @@ export const VideoEditorModal: React.FC<VideoEditorModalProps> = ({
   const [primaryPlaceId, setPrimaryPlaceId] = useState<string>('');
   const [status, setStatus] = useState<ModerationStatus>('APPROVED');
 
-  // Place selection & filtering
+  // Place selection & real paginated server filtering
   const [placeSearch, setPlaceSearch] = useState('');
+  const [debouncedPlaceSearch, setDebouncedPlaceSearch] = useState('');
   const [placeLocalityFilter, setPlaceLocalityFilter] = useState('ALL');
   const [placeCategoryFilter, setPlaceCategoryFilter] = useState('ALL');
+  const [placesPage, setPlacesPage] = useState(1);
+  const [placesTotal, setPlacesTotal] = useState(0);
+  const [placesTotalPages, setPlacesTotalPages] = useState(1);
+  const [availablePlaces, setAvailablePlaces] = useState<Place[]>([]);
+  const [placesCache, setPlacesCache] = useState<Record<string, Place>>({});
+  const [isLoadingPlaces, setIsLoadingPlaces] = useState(false);
+  const [placesError, setPlacesError] = useState<string | null>(null);
+  const [placesReloadKey, setPlacesReloadKey] = useState(0);
+  const placesAbortRef = useRef<AbortController | null>(null);
+  const PLACES_PAGE_SIZE = 20;
 
   // Inline creator creation modal/drawer state
   const [showInlineCreator, setShowInlineCreator] = useState(false);
@@ -107,8 +155,13 @@ export const VideoEditorModal: React.FC<VideoEditorModalProps> = ({
   const [inlineCreatorError, setInlineCreatorError] = useState<string | null>(null);
   const [creatorSuccessToast, setCreatorSuccessToast] = useState<string | null>(null);
 
+  const { showSuccess, showError } = useAdminToast();
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const [pendingVideoPayload, setPendingVideoPayload] = useState<Record<string, unknown> | null>(null);
+  const [pendingInlineCreator, setPendingInlineCreator] = useState<Record<string, unknown> | null>(null);
+  const videoSaveLockRef = useRef(false);
+  const inlineCreatorLockRef = useRef(false);
 
   // Live URL validation state
   const [urlValidation, setUrlValidation] = useState<{
@@ -121,86 +174,234 @@ export const VideoEditorModal: React.FC<VideoEditorModalProps> = ({
   const [previewState, setPreviewState] = useState<PreviewState>('idle');
   const [previewData, setPreviewData] = useState<VideoPreviewData | null>(null);
   const [previewError, setPreviewError] = useState<string | undefined>(undefined);
+  const [isRefreshingMetadata, setIsRefreshingMetadata] = useState(false);
+  const [metadataFeedback, setMetadataFeedback] = useState<{
+    type: 'info' | 'warning' | 'error';
+    message: string;
+  } | null>(null);
+  const [thumbnailPreviewFailed, setThumbnailPreviewFailed] = useState(false);
+  const [dismissedSuggestedHandle, setDismissedSuggestedHandle] = useState<string | null>(null);
+
+  const manualEditedRef = useRef<Record<ManualEditableField, boolean>>({
+    ...EMPTY_MANUAL_EDITS,
+  });
+  const currentFieldsRef = useRef({
+    title: '',
+    description: '',
+    thumbnailUrl: '',
+    externalCreatorHandle: '',
+    externalCreatorDisplayName: '',
+  });
+  currentFieldsRef.current = {
+    title,
+    description,
+    thumbnailUrl,
+    externalCreatorHandle,
+    externalCreatorDisplayName,
+  };
+
+  useEffect(() => {
+    setThumbnailPreviewFailed(false);
+  }, [thumbnailUrl]);
 
   const abortControllerRef = useRef<AbortController | null>(null);
   const debounceTimerRef = useRef<NodeJS.Timeout | null>(null);
 
-  // Safe preview fetcher with cancellation
-  const fetchPreviewForUrl = useCallback(async (url: string) => {
-    const trimmed = url.trim();
-    if (!trimmed) {
-      setPreviewState('idle');
-      setPreviewData(null);
-      setPreviewError(undefined);
-      return;
-    }
-
-    const parsed = parseAndValidateVideoUrl(trimmed);
-    if (!parsed.isValid || !parsed.data) {
-      setPreviewState('invalid_format');
-      setPreviewData(null);
-      setPreviewError(parsed.error || 'Formato de enlace no admitido');
-      return;
-    }
-
-    // Cancel in-flight request
-    if (abortControllerRef.current) {
-      abortControllerRef.current.abort();
-    }
-    const controller = new AbortController();
-    abortControllerRef.current = controller;
-
-    setPreviewState('loading');
-    setPreviewError(undefined);
-
-    try {
-      const res = await fetch(`/api/creators/oembed?url=${encodeURIComponent(trimmed)}`, {
-        signal: controller.signal,
-      });
-
-      const json = await res.json();
-      if (controller.signal.aborted) return;
-
-      if (json.state === 'ready' && json.data) {
-        setPreviewState('ready');
-        setPreviewData(json.data);
+  // Safe preview fetcher with cancellation (never overwrites manually edited or populated fields)
+  const fetchPreviewForUrl = useCallback(
+    async (url: string, options?: { isManualRefresh?: boolean }) => {
+      const isManualRefresh = Boolean(options?.isManualRefresh);
+      const trimmed = url.trim();
+      if (!trimmed) {
+        setPreviewState('idle');
+        setPreviewData(null);
         setPreviewError(undefined);
+        setMetadataFeedback(null);
+        return;
+      }
 
-        // Smart auto-fill for empty fields (without overwriting existing text)
-        if (json.data.title) {
-          setTitle((prev) => (!prev.trim() ? json.data.title : prev));
-        }
-        if (json.data.authorName) {
-          setExternalCreatorDisplayName((prev) =>
-            !prev.trim() ? json.data.authorName : prev
-          );
-        }
-        if (json.data.thumbnailUrl) {
-          setThumbnailUrl((prev) =>
-            !prev.trim() ? json.data.thumbnailUrl : prev
-          );
-        }
-      } else if (json.state === 'unavailable') {
-        setPreviewState('unavailable');
-        setPreviewData(null);
-        setPreviewError(json.message || 'No se pudo generar la vista previa. El enlace original puede registrarse igualmente.');
-      } else if (json.state === 'provider_error') {
-        setPreviewState('provider_error');
-        setPreviewData(null);
-        setPreviewError(json.message || 'Error temporal del proveedor. Puedes registrar el video con su enlace original.');
-      } else {
+      const parsed = parseAndValidateVideoUrl(trimmed);
+      if (!parsed.isValid || !parsed.data) {
         setPreviewState('invalid_format');
         setPreviewData(null);
-        setPreviewError(json.error || json.message || 'Enlace no válido');
+        setPreviewError(parsed.error || 'Formato de enlace no admitido');
+        setMetadataFeedback({
+          type: 'error',
+          message: parsed.error || 'El enlace no tiene un formato válido.',
+        });
+        return;
       }
-    } catch (err: any) {
-      if (err.name === 'AbortError') return;
-      console.error('[Preview Fetch Error]:', err);
-      setPreviewState('provider_error');
-      setPreviewData(null);
-      setPreviewError('Error de conexión al obtener la vista previa oficial.');
-    }
-  }, []);
+
+      // Cancel in-flight request
+      if (abortControllerRef.current) {
+        abortControllerRef.current.abort();
+      }
+      const controller = new AbortController();
+      abortControllerRef.current = controller;
+
+      if (isManualRefresh) {
+        setIsRefreshingMetadata(true);
+      } else {
+        setPreviewState('loading');
+      }
+      setPreviewError(undefined);
+      setMetadataFeedback(null);
+
+      try {
+        const res = await fetch(`/api/creators/oembed?url=${encodeURIComponent(trimmed)}`, {
+          signal: controller.signal,
+        });
+
+        if (controller.signal.aborted) return;
+
+        if (res.status === 429) {
+          const retryAfter = res.headers.get('Retry-After');
+          const waitText = retryAfter ? ` Intenta nuevamente en ${retryAfter}s.` : ' Espera un momento antes de volver a consultar.';
+          const rateMsg = `Límite temporal de consultas oEmbed alcanzado.${waitText}`;
+          setPreviewError(rateMsg);
+          setMetadataFeedback({ type: 'warning', message: rateMsg });
+          if (!isManualRefresh) {
+            setPreviewState('provider_error');
+            setPreviewData(null);
+          }
+          return;
+        }
+
+        const json = await res.json().catch(() => null);
+        if (controller.signal.aborted) return;
+
+        if (json?.state === 'ready' && json.data) {
+          const data: VideoPreviewData = json.data;
+          setPreviewState('ready');
+          setPreviewData(data);
+          setPreviewError(undefined);
+
+          const snapshot = currentFieldsRef.current;
+          const edited = manualEditedRef.current;
+          const updatedFields: string[] = [];
+          const preservedFields: string[] = [];
+
+          // Title & full original caption/description
+          if (data.title && data.metadata?.oembedAvailable !== false) {
+            const safeTitle = data.title.trim().slice(0, 140);
+            if (!edited.title && !snapshot.title.trim()) {
+              setTitle(safeTitle);
+              updatedFields.push('título');
+            } else {
+              preservedFields.push('título');
+            }
+
+            const shouldSuggestDescription =
+              data.platform === 'tiktok' || data.title.trim().length > 140;
+            if (shouldSuggestDescription) {
+              if (!edited.description && !snapshot.description.trim()) {
+                setDescription(data.title.trim().slice(0, 1000));
+                updatedFields.push('descripción');
+              } else if (data.title.trim() !== snapshot.description.trim()) {
+                preservedFields.push('descripción');
+              }
+            }
+          }
+
+          // External creator display name (never overwrites manual edit or populated value)
+          if (data.authorName && data.metadata?.oembedAvailable !== false) {
+            if (!edited.externalCreatorDisplayName && !snapshot.externalCreatorDisplayName.trim()) {
+              setExternalCreatorDisplayName(data.authorName.trim());
+              updatedFields.push('nombre del autor');
+            } else {
+              preservedFields.push('nombre del autor');
+            }
+          }
+
+          // External creator handle (never auto-links creatorProfileId!)
+          if (data.authorHandle) {
+            const cleanHandle = data.authorHandle.trim().replace(/^@+/, '');
+            if (cleanHandle) {
+              if (!edited.externalCreatorHandle && !snapshot.externalCreatorHandle.trim()) {
+                setExternalCreatorHandle(cleanHandle);
+                updatedFields.push('handle');
+              } else if (
+                cleanHandle.toLowerCase() !==
+                snapshot.externalCreatorHandle.trim().replace(/^@+/, '').toLowerCase()
+              ) {
+                preservedFields.push('handle');
+              }
+            }
+          }
+
+          // External thumbnail URL (only HTTPS external reference, never downloaded to R2)
+          if (data.thumbnailUrl && isSafeHttpsImageUrl(data.thumbnailUrl)) {
+            if (!edited.thumbnailUrl && !snapshot.thumbnailUrl.trim()) {
+              setThumbnailUrl(data.thumbnailUrl.trim());
+              updatedFields.push('miniatura');
+            } else if (data.thumbnailUrl.trim() !== snapshot.thumbnailUrl.trim()) {
+              preservedFields.push('miniatura');
+            }
+          }
+
+          // Build honest, concise feedback summary
+          const notes: string[] = [];
+          if (updatedFields.length > 0) {
+            notes.push(`Se completó: ${updatedFields.join(', ')}.`);
+          }
+          if (preservedFields.length > 0) {
+            notes.push(`Se conservó tu edición o valor actual en: ${preservedFields.join(', ')}.`);
+          }
+          if (data.metadata?.warning) {
+            notes.push(data.metadata.warning);
+          }
+
+          if (notes.length > 0) {
+            const hasWarning = Boolean(data.metadata?.warning) || data.metadata?.oembedAvailable === false;
+            setMetadataFeedback({
+              type: hasWarning ? 'warning' : 'info',
+              message: notes.join(' '),
+            });
+          } else if (isManualRefresh) {
+            setMetadataFeedback({
+              type: 'info',
+              message: `Consulta completada desde ${getPlatformDisplayName(data.platform)}. No se realizaron cambios en los campos actuales.`,
+            });
+          }
+        } else if (json?.state === 'unavailable') {
+          setPreviewState('unavailable');
+          setPreviewData(null);
+          const msg =
+            json.message ||
+            'No se pudo generar la vista previa. El enlace original puede registrarse igualmente y puedes completar los metadatos manualmente.';
+          setPreviewError(msg);
+          setMetadataFeedback({ type: 'warning', message: msg });
+        } else if (json?.state === 'provider_error') {
+          setPreviewState('provider_error');
+          setPreviewData(null);
+          const msg =
+            json.message ||
+            'Error temporal del proveedor. Puedes registrar el video con su enlace original.';
+          setPreviewError(msg);
+          setMetadataFeedback({ type: 'warning', message: msg });
+        } else {
+          setPreviewState('invalid_format');
+          setPreviewData(null);
+          const msg = json?.error || json?.message || 'Enlace no válido';
+          setPreviewError(msg);
+          setMetadataFeedback({ type: 'error', message: msg });
+        }
+      } catch (err: any) {
+        if (err.name === 'AbortError') return;
+        console.error('[Preview Fetch Error]:', err);
+        const msg = 'Error de conexión al consultar los metadatos oficiales.';
+        setPreviewState('provider_error');
+        setPreviewData(null);
+        setPreviewError(msg);
+        setMetadataFeedback({ type: 'error', message: msg });
+      } finally {
+        if (!controller.signal.aborted) {
+          setIsRefreshingMetadata(false);
+        }
+      }
+    },
+    []
+  );
 
   // Modal open/close and initial data loading
   useEffect(() => {
@@ -210,7 +411,28 @@ export const VideoEditorModal: React.FC<VideoEditorModalProps> = ({
       return;
     }
 
+    manualEditedRef.current = { ...EMPTY_MANUAL_EDITS };
+    setMetadataFeedback(null);
+    setIsRefreshingMetadata(false);
+    setDismissedSuggestedHandle(null);
+    setThumbnailPreviewFailed(false);
+
     if (initialVideo) {
+      const initialExternalHandle =
+        initialVideo.externalCreatorHandle ||
+        (initialVideo.externalMetrics as any)?.creatorHandle ||
+        '';
+      const initialExternalName =
+        initialVideo.externalCreatorDisplayName ||
+        (initialVideo.externalMetrics as any)?.creatorDisplayName ||
+        '';
+      currentFieldsRef.current = {
+        title: initialVideo.title || '',
+        description: initialVideo.description || '',
+        thumbnailUrl: initialVideo.thumbnailUrl || '',
+        externalCreatorHandle: initialExternalHandle,
+        externalCreatorDisplayName: initialExternalName,
+      };
       setVideoUrl(initialVideo.videoUrl);
       setTitle(initialVideo.title);
       setDescription(initialVideo.description || '');
@@ -236,14 +458,31 @@ export const VideoEditorModal: React.FC<VideoEditorModalProps> = ({
       setThumbnailUrl(initialVideo.thumbnailUrl || '');
       setStatus(initialVideo.status);
 
-      const pIds = initialVideo.places?.map((p) => p.id) || [];
+      const initialPlaces = initialVideo.places || [];
+      const pIds = initialPlaces.map((p) => p.id);
       setSelectedPlaceIds(pIds);
       setPrimaryPlaceId(pIds[0] || '');
+      if (initialPlaces.length > 0) {
+        const seededCache: Record<string, Place> = {};
+        for (const p of initialPlaces) {
+          seededCache[p.id] = p;
+        }
+        setPlacesCache(seededCache);
+      } else {
+        setPlacesCache({});
+      }
       setUrlValidation({ isValid: true, platform: initialVideo.platform });
 
       // Automatically resolve preview for the existing video being edited
       fetchPreviewForUrl(initialVideo.videoUrl);
     } else {
+      currentFieldsRef.current = {
+        title: '',
+        description: '',
+        thumbnailUrl: '',
+        externalCreatorHandle: '',
+        externalCreatorDisplayName: '',
+      };
       setVideoUrl('');
       setTitle('');
       setDescription('');
@@ -257,6 +496,7 @@ export const VideoEditorModal: React.FC<VideoEditorModalProps> = ({
       setThumbnailUrl('');
       setSelectedPlaceIds([]);
       setPrimaryPlaceId('');
+      setPlacesCache({});
       setStatus('APPROVED');
       setUrlValidation({ isValid: false });
       setPreviewState('idle');
@@ -265,17 +505,131 @@ export const VideoEditorModal: React.FC<VideoEditorModalProps> = ({
     }
     setErrorMessage(null);
     setPlaceSearch('');
+    setDebouncedPlaceSearch('');
     setPlaceLocalityFilter('ALL');
     setPlaceCategoryFilter('ALL');
+    setPlacesPage(1);
+    setPlacesError(null);
     setShowInlineCreator(false);
     setInlineCreatorError(null);
     setCreatorSuccessToast(null);
+    setPendingVideoPayload(null);
+    setPendingInlineCreator(null);
+    videoSaveLockRef.current = false;
+    inlineCreatorLockRef.current = false;
 
     return () => {
       if (abortControllerRef.current) abortControllerRef.current.abort();
+      if (placesAbortRef.current) placesAbortRef.current.abort();
       if (debounceTimerRef.current) clearTimeout(debounceTimerRef.current);
     };
   }, [initialVideo, isOpen, fetchPreviewForUrl]);
+
+  // Debounce place search query before querying the backend
+  useEffect(() => {
+    const timer = setTimeout(() => {
+      setDebouncedPlaceSearch(placeSearch.trim());
+      setPlacesPage(1);
+    }, 300);
+    return () => clearTimeout(timer);
+  }, [placeSearch]);
+
+  // Fetch real PUBLISHED places from Neon via GET /api/admin/places
+  useEffect(() => {
+    if (!isOpen) return;
+
+    if (placesAbortRef.current) {
+      placesAbortRef.current.abort();
+    }
+    const controller = new AbortController();
+    placesAbortRef.current = controller;
+
+    const loadPlaces = async () => {
+      setIsLoadingPlaces(true);
+      setPlacesError(null);
+      try {
+        const params = new URLSearchParams({
+          status: 'PUBLISHED',
+          page: String(placesPage),
+          limit: String(PLACES_PAGE_SIZE),
+          sortBy: 'name',
+          sortOrder: 'asc',
+        });
+        if (debouncedPlaceSearch) {
+          params.set('search', debouncedPlaceSearch);
+        }
+        if (placeLocalityFilter !== 'ALL') {
+          params.set('localityId', placeLocalityFilter);
+        }
+        if (placeCategoryFilter !== 'ALL') {
+          params.set('category', placeCategoryFilter);
+        }
+
+        const headers: Record<string, string> = {};
+        if (token) headers['Authorization'] = `Bearer ${token}`;
+
+        const res = await fetch(`/api/admin/places?${params.toString()}`, {
+          credentials: 'include',
+          headers,
+          signal: controller.signal,
+        });
+
+        const json = await res.json().catch(() => null);
+        if (controller.signal.aborted) return;
+
+        if (!res.ok || !json?.success) {
+          throw new Error(json?.error || 'No se pudo cargar el catálogo de lugares publicados.');
+        }
+
+        const fetched: Place[] = Array.isArray(json.data) ? json.data : [];
+        setAvailablePlaces(fetched);
+        setPlacesTotal(typeof json.total === 'number' ? json.total : fetched.length);
+        setPlacesTotalPages(typeof json.totalPages === 'number' && json.totalPages > 0 ? json.totalPages : 1);
+
+        if (fetched.length > 0) {
+          setPlacesCache((prev) => {
+            const next = { ...prev };
+            for (const p of fetched) {
+              next[p.id] = p;
+            }
+            return next;
+          });
+        }
+      } catch (err: any) {
+        if (err?.name === 'AbortError') return;
+        console.error('[VideoEditorModal] Error fetching places:', err);
+        setAvailablePlaces([]);
+        setPlacesError(err?.message || 'Error de conexión al consultar lugares.');
+      } finally {
+        if (!controller.signal.aborted) {
+          setIsLoadingPlaces(false);
+        }
+      }
+    };
+
+    loadPlaces();
+
+    return () => {
+      controller.abort();
+    };
+  }, [isOpen, debouncedPlaceSearch, placeLocalityFilter, placeCategoryFilter, placesPage, token, placesReloadKey]);
+
+  useEffect(() => {
+    if (!isOpen) return;
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (
+        event.key === 'Escape' &&
+        !isSubmitting &&
+        !isCreatingCreator &&
+        !pendingVideoPayload &&
+        !pendingInlineCreator
+      ) {
+        onClose();
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [isOpen, isSubmitting, isCreatingCreator, pendingVideoPayload, pendingInlineCreator, onClose]);
 
   // Handle URL change with live validation & debounced preview fetch
   const handleUrlChange = (url: string) => {
@@ -303,8 +657,13 @@ export const VideoEditorModal: React.FC<VideoEditorModalProps> = ({
         platform: parsed.data.platform,
       });
 
-      // Auto-detect author handle if creatorProfileId is not assigned
-      if (parsed.data.authorHandle && !creatorProfileId && !externalCreatorHandle) {
+      // Auto-detect author handle only if untouched and empty (never auto-links creatorProfileId)
+      if (
+        parsed.data.authorHandle &&
+        !creatorProfileId &&
+        !externalCreatorHandle &&
+        !manualEditedRef.current.externalCreatorHandle
+      ) {
         setExternalCreatorHandle(parsed.data.authorHandle);
       }
 
@@ -321,21 +680,29 @@ export const VideoEditorModal: React.FC<VideoEditorModalProps> = ({
       setPreviewState('invalid_format');
       setPreviewData(null);
       setPreviewError(parsed.error);
+      setMetadataFeedback(null);
       if (abortControllerRef.current) {
         abortControllerRef.current.abort();
       }
     }
   };
 
-  const handleRetryPreview = () => {
-    if (videoUrl.trim()) {
-      fetchPreviewForUrl(videoUrl);
+  const handleManualRefreshMetadata = () => {
+    if (videoUrl.trim() && urlValidation.isValid && !isRefreshingMetadata) {
+      fetchPreviewForUrl(videoUrl, { isManualRefresh: true });
     }
   };
 
-  // Inline creator creation handler
-  const handleCreateCreatorInline = async (e: React.FormEvent) => {
+  const handleRetryPreview = () => {
+    if (videoUrl.trim()) {
+      fetchPreviewForUrl(videoUrl, { isManualRefresh: previewState === 'ready' });
+    }
+  };
+
+  // Inline creator creation handler (validate first, confirm before POST)
+  const handleCreateCreatorInline = (e: React.FormEvent) => {
     e.preventDefault();
+    if (isCreatingCreator) return;
     setInlineCreatorError(null);
 
     const cleanHandle = inlineHandle.trim().toLowerCase().replace(/^@+/, '');
@@ -349,7 +716,22 @@ export const VideoEditorModal: React.FC<VideoEditorModalProps> = ({
       return;
     }
 
+    setPendingInlineCreator({
+      handle: cleanHandle,
+      displayName: inlineDisplayName.trim(),
+      primaryPlatform: inlinePlatform,
+      bio: inlineBio.trim() || undefined,
+      avatarUrl: inlineAvatarUrl.trim() || undefined,
+      isPublic: true,
+      isVerified: false,
+    });
+  };
+
+  const executeConfirmedInlineCreator = async () => {
+    if (!pendingInlineCreator || isCreatingCreator || inlineCreatorLockRef.current) return;
+    inlineCreatorLockRef.current = true;
     setIsCreatingCreator(true);
+    setInlineCreatorError(null);
     try {
       const headers: Record<string, string> = {
         'Content-Type': 'application/json',
@@ -359,20 +741,12 @@ export const VideoEditorModal: React.FC<VideoEditorModalProps> = ({
         method: 'POST',
         credentials: 'include',
         headers,
-        body: JSON.stringify({
-          handle: cleanHandle,
-          displayName: inlineDisplayName.trim(),
-          primaryPlatform: inlinePlatform,
-          bio: inlineBio.trim() || undefined,
-          avatarUrl: inlineAvatarUrl.trim() || undefined,
-          isPublic: true,
-          isVerified: false,
-        }),
+        body: JSON.stringify(pendingInlineCreator),
       });
 
-      const json = await res.json();
-      if (!res.ok || !json.success) {
-        throw new Error(json.error || 'Error al registrar el perfil del creador');
+      const json = await res.json().catch(() => null);
+      if (!res.ok || !json?.success) {
+        throw new Error(json?.error || 'Error al registrar el perfil del creador');
       }
 
       const created: CreatorProfile = json.data;
@@ -387,19 +761,26 @@ export const VideoEditorModal: React.FC<VideoEditorModalProps> = ({
       setInlineDisplayName('');
       setInlineBio('');
       setInlineAvatarUrl('');
-      setCreatorSuccessToast(`Creador @${created.handle} (${created.displayName}) registrado y asignado exitosamente.`);
-      setTimeout(() => setCreatorSuccessToast(null), 5000);
+      setPendingInlineCreator(null);
+      const message = `Creador @${created.handle} (${created.displayName}) registrado y asignado exitosamente.`;
+      showSuccess(message);
 
       // Notify parent view so creators directory stays in sync
       onCreatorCreated?.(created);
     } catch (err) {
-      setInlineCreatorError(err instanceof Error ? err.message : 'Error inesperado al crear creador');
+      const message = formatAdminErrorMessage(err, 'No se pudo registrar el perfil del creador.');
+      setPendingInlineCreator(null);
+      setInlineCreatorError(message);
+      showError(message, 'No se pudo registrar el creador');
     } finally {
       setIsCreatingCreator(false);
+      inlineCreatorLockRef.current = false;
     }
   };
 
-  const handleTogglePlace = (placeId: string) => {
+  const handleTogglePlace = (place: Place) => {
+    const placeId = place.id;
+    setPlacesCache((prev) => ({ ...prev, [placeId]: place }));
     setSelectedPlaceIds((prev) => {
       if (prev.includes(placeId)) {
         const next = prev.filter((id) => id !== placeId);
@@ -418,32 +799,19 @@ export const VideoEditorModal: React.FC<VideoEditorModalProps> = ({
     });
   };
 
-  // Robust multi-criteria place filtering
-  const filteredPlaces = useMemo(() => {
-    const q = placeSearch.toLowerCase().trim();
-    return INITIAL_PLACES.filter((p) => {
-      const matchesSearch =
-        !q ||
-        p.name.toLowerCase().includes(q) ||
-        p.localityName.toLowerCase().includes(q) ||
-        p.category.toLowerCase().includes(q) ||
-        (p.tags && p.tags.some((t) => t.toLowerCase().includes(q)));
-
-      const matchesLocality =
-        placeLocalityFilter === 'ALL' ||
-        p.localityId === placeLocalityFilter ||
-        p.localityName.toLowerCase() === placeLocalityFilter.toLowerCase();
-
-      const matchesCategory =
-        placeCategoryFilter === 'ALL' ||
-        p.category.toLowerCase() === placeCategoryFilter.toLowerCase();
-
-      return matchesSearch && matchesLocality && matchesCategory;
+  const handleRemoveSelectedPlace = (placeId: string) => {
+    setSelectedPlaceIds((prev) => {
+      const next = prev.filter((id) => id !== placeId);
+      if (primaryPlaceId === placeId) {
+        setPrimaryPlaceId(next[0] || '');
+      }
+      return next;
     });
-  }, [placeSearch, placeLocalityFilter, placeCategoryFilter]);
+  };
 
-  const handleSubmit = async (e: React.FormEvent) => {
+  const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
+    if (isSubmitting || isCreatingCreator) return;
     setErrorMessage(null);
 
     if (!urlValidation.isValid) {
@@ -456,26 +824,36 @@ export const VideoEditorModal: React.FC<VideoEditorModalProps> = ({
       return;
     }
 
+    const payload: Record<string, unknown> = {
+      videoUrl: videoUrl.trim(),
+      title: title.trim(),
+      description: description.trim() || null,
+      contentType,
+      category,
+      localityId: localityId || null,
+      thumbnailUrl: thumbnailUrl.trim() || null,
+      creatorProfileId: creatorProfileId || null,
+      externalCreatorHandle: externalCreatorHandle.trim() ? externalCreatorHandle.trim().replace(/^@+/, '') : null,
+      externalCreatorDisplayName: externalCreatorDisplayName.trim() || null,
+      externalCreatorAvatarUrl: externalCreatorAvatarUrl.trim() || null,
+      placeIds: selectedPlaceIds,
+      primaryPlaceId: primaryPlaceId || selectedPlaceIds[0] || null,
+    };
+
+    if (!isEditing) {
+      payload.status = status === 'APPROVED' || status === 'PENDING' ? status : 'PENDING';
+    }
+
+    setPendingVideoPayload(payload);
+  };
+
+  const executeConfirmedVideoSave = async () => {
+    if (!pendingVideoPayload || isSubmitting || videoSaveLockRef.current) return;
+    videoSaveLockRef.current = true;
     setIsSubmitting(true);
+    setErrorMessage(null);
 
     try {
-      const payload = {
-        videoUrl: videoUrl.trim(),
-        title: title.trim(),
-        description: description.trim() || null,
-        contentType,
-        category,
-        localityId: localityId || null,
-        thumbnailUrl: thumbnailUrl.trim() || null,
-        creatorProfileId: creatorProfileId || null,
-        externalCreatorHandle: externalCreatorHandle.trim() ? externalCreatorHandle.trim().replace(/^@+/, '') : null,
-        externalCreatorDisplayName: externalCreatorDisplayName.trim() || null,
-        externalCreatorAvatarUrl: externalCreatorAvatarUrl.trim() || null,
-        placeIds: selectedPlaceIds,
-        primaryPlaceId: primaryPlaceId || selectedPlaceIds[0] || null,
-        status,
-      };
-
       const endpoint = isEditing ? `/api/admin/videos/${initialVideo!.id}` : '/api/admin/videos';
       const method = isEditing ? 'PUT' : 'POST';
 
@@ -487,24 +865,48 @@ export const VideoEditorModal: React.FC<VideoEditorModalProps> = ({
         method,
         credentials: 'include',
         headers,
-        body: JSON.stringify(payload),
+        body: JSON.stringify(pendingVideoPayload),
       });
 
-      const json = await res.json();
-      if (!res.ok || !json.success) {
-        throw new Error(json.error || 'Error al procesar la publicación');
+      const json = await res.json().catch(() => null);
+      if (!res.ok || !json?.success) {
+        throw new Error(json?.error || 'Error al procesar la publicación');
       }
 
+      setPendingVideoPayload(null);
+      showSuccess(
+        json?.message ||
+          (isEditing
+            ? `Video "${title.trim()}" actualizado correctamente.`
+            : `Video "${title.trim()}" registrado correctamente.`)
+      );
       onVideoSaved();
       onClose();
     } catch (err) {
-      setErrorMessage(err instanceof Error ? err.message : 'Error inesperado');
+      const message = formatAdminErrorMessage(err, 'No se pudo guardar la publicación de video.');
+      setPendingVideoPayload(null);
+      setErrorMessage(message);
+      showError(message, isEditing ? 'No se pudo actualizar el video' : 'No se pudo registrar el video');
     } finally {
       setIsSubmitting(false);
+      videoSaveLockRef.current = false;
     }
   };
 
   if (!isOpen) return null;
+
+  const platformLabel = getPlatformDisplayName(urlValidation.platform || previewData?.platform);
+  const normalizedExternalHandle = (externalCreatorHandle || previewData?.authorHandle || '')
+    .trim()
+    .replace(/^@+/, '')
+    .toLowerCase();
+  const matchedRegisteredCreator =
+    !creatorProfileId && normalizedExternalHandle
+      ? localCreators.find((c) => c.handle.trim().replace(/^@+/, '').toLowerCase() === normalizedExternalHandle) || null
+      : null;
+  const showCreatorMatchSuggestion =
+    Boolean(matchedRegisteredCreator) &&
+    dismissedSuggestedHandle !== normalizedExternalHandle;
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/70 backdrop-blur-xs overflow-y-auto">
@@ -578,17 +980,127 @@ export const VideoEditorModal: React.FC<VideoEditorModalProps> = ({
           </div>
 
           {/* Previsualización Oficial Automática de Video */}
-          <div className="space-y-1.5">
-            <label className="block text-xs font-semibold text-slate-800">
-              Previsualización Oficial del Video
-            </label>
+          <div className="space-y-2">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <label className="block text-xs font-semibold text-slate-800">
+                Previsualización Oficial del Video
+              </label>
+              <button
+                type="button"
+                onClick={handleManualRefreshMetadata}
+                disabled={!urlValidation.isValid || isRefreshingMetadata || previewState === 'loading'}
+                className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-[11px] font-semibold bg-white border border-slate-300 text-slate-700 hover:bg-slate-50 hover:text-slate-900 disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer transition-colors"
+              >
+                <RefreshCw className={`w-3 h-3 ${isRefreshingMetadata || previewState === 'loading' ? 'animate-spin' : ''}`} />
+                <span>
+                  {isRefreshingMetadata
+                    ? 'Actualizando...'
+                    : `Actualizar información desde ${platformLabel}`}
+                </span>
+              </button>
+            </div>
+
+            {metadataFeedback && (
+              <div
+                className={`p-2.5 rounded-lg border text-[11px] flex items-start gap-2 ${
+                  metadataFeedback.type === 'error'
+                    ? 'bg-red-50 border-red-200 text-red-700'
+                    : metadataFeedback.type === 'warning'
+                    ? 'bg-amber-50 border-amber-200 text-amber-800'
+                    : 'bg-sky-50 border-sky-200 text-sky-800'
+                }`}
+              >
+                {metadataFeedback.type === 'info' ? (
+                  <Info className="w-3.5 h-3.5 shrink-0 mt-0.5 text-sky-600" />
+                ) : (
+                  <AlertCircle
+                    className={`w-3.5 h-3.5 shrink-0 mt-0.5 ${
+                      metadataFeedback.type === 'error' ? 'text-red-500' : 'text-amber-600'
+                    }`}
+                  />
+                )}
+                <span>{metadataFeedback.message}</span>
+              </div>
+            )}
+
             <VideoPreviewCard
               state={previewState}
               data={previewData}
               rawUrl={videoUrl}
               errorMessage={previewError}
+              thumbnailUrlOverride={thumbnailUrl}
+              authorHandle={externalCreatorHandle || previewData?.authorHandle}
+              manualTitle={title}
               onRetry={handleRetryPreview}
+              onRefresh={handleManualRefreshMetadata}
+              isRefreshing={isRefreshingMetadata}
             />
+          </div>
+
+          {/* Editable External Thumbnail URL */}
+          <div className="p-3.5 bg-slate-50 border border-slate-200 rounded-xl space-y-2.5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <label className="block text-xs font-semibold text-slate-800">
+                Miniatura del video (URL externa)
+              </label>
+              {thumbnailUrl.trim() && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    manualEditedRef.current.thumbnailUrl = true;
+                    setThumbnailUrl('');
+                  }}
+                  className="inline-flex items-center gap-1 text-[11px] font-medium text-slate-500 hover:text-red-600 cursor-pointer"
+                >
+                  <Trash2 className="w-3 h-3" />
+                  <span>Limpiar URL</span>
+                </button>
+              )}
+            </div>
+
+            <div className="flex flex-col sm:flex-row gap-3 items-start">
+              <div className="w-28 h-16 rounded-lg overflow-hidden bg-slate-200 border border-slate-300 shrink-0 flex items-center justify-center">
+                {thumbnailUrl.trim() && !thumbnailPreviewFailed ? (
+                  <img
+                    src={thumbnailUrl.trim()}
+                    alt="Vista previa de miniatura"
+                    className="w-full h-full object-cover"
+                    referrerPolicy="no-referrer"
+                    onError={() => setThumbnailPreviewFailed(true)}
+                  />
+                ) : (
+                  <div className="text-slate-400 flex flex-col items-center justify-center px-1 text-center">
+                    <ImageOff className="w-4 h-4" />
+                    <span className="text-[9px] leading-tight mt-0.5">
+                      {thumbnailUrl.trim() && thumbnailPreviewFailed ? 'No disponible' : 'Sin miniatura'}
+                    </span>
+                  </div>
+                )}
+              </div>
+
+              <div className="flex-1 w-full space-y-1">
+                <input
+                  type="url"
+                  value={thumbnailUrl}
+                  onChange={(e) => {
+                    manualEditedRef.current.thumbnailUrl = true;
+                    setThumbnailUrl(e.target.value);
+                  }}
+                  placeholder="https://... (se completa automáticamente si oEmbed la devuelve)"
+                  className="w-full text-xs p-2 bg-white border border-slate-300 rounded-lg focus:outline-none focus:border-[#E85B49]"
+                  maxLength={1500}
+                />
+                {thumbnailUrl.trim() && thumbnailPreviewFailed && (
+                  <p className="text-[11px] text-amber-700 flex items-center gap-1">
+                    <AlertCircle className="w-3 h-3 shrink-0" />
+                    <span>No se pudo cargar la imagen externa (el enlace puede haber expirado o bloquear vista previa).</span>
+                  </p>
+                )}
+                <p className="text-[10px] text-slate-500">
+                  Se guarda como referencia externa; no se descarga ni aloja en R2. Las miniaturas firmadas de TikTok pueden expirar con el tiempo.
+                </p>
+              </div>
+            </div>
           </div>
 
           {/* Title & Description */}
@@ -600,7 +1112,10 @@ export const VideoEditorModal: React.FC<VideoEditorModalProps> = ({
               <input
                 type="text"
                 value={title}
-                onChange={(e) => setTitle(e.target.value)}
+                onChange={(e) => {
+                  manualEditedRef.current.title = true;
+                  setTitle(e.target.value);
+                }}
                 placeholder="Ej. Los mejores ceviches de Huanchaco frente al mar"
                 className="w-full text-xs p-2.5 bg-white border border-slate-300 rounded-lg focus:outline-none focus:border-[#E85B49]"
                 required
@@ -612,12 +1127,15 @@ export const VideoEditorModal: React.FC<VideoEditorModalProps> = ({
 
             <div className="space-y-1.5 md:col-span-2">
               <label className="block text-xs font-semibold text-slate-800">
-                Descripción / Resumen
+                Descripción / Texto Original del Video
               </label>
               <textarea
                 value={description}
-                onChange={(e) => setDescription(e.target.value)}
-                placeholder="Detalle o recomendación turística descrita en el video..."
+                onChange={(e) => {
+                  manualEditedRef.current.description = true;
+                  setDescription(e.target.value);
+                }}
+                placeholder="Descripción o texto original recuperado de la plataforma o editado manualmente..."
                 rows={2}
                 className="w-full text-xs p-2.5 bg-white border border-slate-300 rounded-lg focus:outline-none focus:border-[#E85B49]"
                 maxLength={1000}
@@ -709,30 +1227,61 @@ export const VideoEditorModal: React.FC<VideoEditorModalProps> = ({
                   onChange={(e) => setCreatorProfileId(e.target.value)}
                   className="w-full text-xs p-2.5 bg-white border border-slate-300 rounded-lg focus:outline-none focus:border-[#E85B49]"
                 >
-                  <option value="">— Sin creador asignado (Oficial / General) —</option>
+                  <option value="">— Sin perfil de RiyMo vinculado (solo creador externo) —</option>
                   {localCreators.map((c) => (
                     <option key={c.id} value={c.id}>
                       @{c.handle} ({c.displayName}) - {c.primaryPlatform}
                     </option>
                   ))}
                 </select>
+                <p className="text-[10px] text-slate-500">
+                  Opcional. El perfil registrado de RiyMo nunca se vincula automáticamente por coincidencia de @handle.
+                </p>
               </div>
 
               <div className="space-y-1.5">
                 <label className="block text-xs font-semibold text-slate-800">
                   Estado de la Publicación
                 </label>
-                <select
-                  value={status}
-                  onChange={(e) => setStatus(e.target.value as ModerationStatus)}
-                  className="w-full text-xs p-2.5 bg-white border border-slate-300 rounded-lg focus:outline-none focus:border-[#E85B49] font-medium"
-                >
-                  <option value="APPROVED">Aprobado (Visible en el ranking público)</option>
-                  <option value="PENDING">Pendiente de Revisión</option>
-                  <option value="OBSERVED">Observado</option>
-                  <option value="HIDDEN">Oculto</option>
-                  <option value="REJECTED">Rechazado</option>
-                </select>
+                {isEditing ? (
+                  <div className="p-2.5 bg-slate-50 border border-slate-200 rounded-lg space-y-1">
+                    <span
+                      className={`inline-flex items-center px-2 py-0.5 rounded border text-[11px] font-bold ${
+                        status === 'APPROVED'
+                          ? 'bg-emerald-100 text-emerald-800 border-emerald-200'
+                          : status === 'PENDING'
+                          ? 'bg-amber-100 text-amber-800 border-amber-200'
+                          : status === 'OBSERVED'
+                          ? 'bg-yellow-100 text-yellow-800 border-yellow-200'
+                          : status === 'REJECTED'
+                          ? 'bg-rose-100 text-rose-800 border-rose-200'
+                          : 'bg-slate-200 text-slate-700 border-slate-300'
+                      }`}
+                    >
+                      {status === 'APPROVED'
+                        ? 'Aprobado'
+                        : status === 'PENDING'
+                        ? 'Pendiente'
+                        : status === 'OBSERVED'
+                        ? 'Observado'
+                        : status === 'REJECTED'
+                        ? 'Rechazado'
+                        : 'Oculto'}
+                    </span>
+                    <p className="text-[10px] text-slate-500 leading-snug">
+                      El estado de moderación se gestiona desde las acciones de moderación (Aprobar, Observar, Rechazar, Ocultar o Restaurar) para conservar la trazabilidad.
+                    </p>
+                  </div>
+                ) : (
+                  <select
+                    value={status === 'APPROVED' || status === 'PENDING' ? status : 'PENDING'}
+                    onChange={(e) => setStatus(e.target.value as ModerationStatus)}
+                    className="w-full text-xs p-2.5 bg-white border border-slate-300 rounded-lg focus:outline-none focus:border-[#E85B49] font-medium"
+                  >
+                    <option value="APPROVED">Aprobado (Visible en el ranking público)</option>
+                    <option value="PENDING">Pendiente de Revisión</option>
+                  </select>
+                )}
               </div>
             </div>
 
@@ -864,15 +1413,44 @@ export const VideoEditorModal: React.FC<VideoEditorModalProps> = ({
             )}
           </div>
 
+          {/* Non-automatic suggestion when external handle matches a registered RiyMo profile */}
+          {showCreatorMatchSuggestion && matchedRegisteredCreator && !showInlineCreator && (
+            <div className="p-3 bg-sky-50 border border-sky-200 rounded-xl flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+              <div className="text-xs text-sky-900 flex items-start gap-2">
+                <Info className="w-4 h-4 text-sky-600 shrink-0 mt-0.5" />
+                <span>
+                  Se encontró un perfil registrado en RiyMo que coincide con{' '}
+                  <strong>@{matchedRegisteredCreator.handle}</strong> ({matchedRegisteredCreator.displayName}). No se ha vinculado automáticamente.
+                </span>
+              </div>
+              <div className="flex items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => setCreatorProfileId(matchedRegisteredCreator.id)}
+                  className="px-2.5 py-1 rounded-md text-[11px] font-semibold bg-sky-700 text-white hover:bg-sky-800 cursor-pointer"
+                >
+                  Vincular perfil
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setDismissedSuggestedHandle(normalizedExternalHandle)}
+                  className="px-2.5 py-1 rounded-md text-[11px] font-medium bg-white border border-sky-300 text-sky-800 hover:bg-sky-100 cursor-pointer"
+                >
+                  Ignorar
+                </button>
+              </div>
+            </div>
+          )}
+
           {/* External Creator Attribution Fields (when no registered profile is selected) */}
           {!creatorProfileId && !showInlineCreator && (
             <div className="p-3.5 bg-slate-50 border border-slate-200 rounded-xl space-y-3">
-              <div className="flex items-center justify-between">
+              <div className="flex items-center justify-between gap-2 flex-wrap">
                 <label className="block text-xs font-bold text-slate-800">
-                  Identidad del Creador Original (TikTok / Instagram / YouTube)
+                  Creador Externo Original (TikTok / Instagram / YouTube)
                 </label>
                 <span className="text-[11px] text-slate-500">
-                  Conserva la autoría del creador sin atribuir al administrador
+                  Identidad pública del autor sin atribuir al administrador ni crear un perfil de RiyMo
                 </span>
               </div>
 
@@ -886,12 +1464,15 @@ export const VideoEditorModal: React.FC<VideoEditorModalProps> = ({
                     <input
                       type="text"
                       value={externalCreatorHandle.replace(/^@+/, '')}
-                      onChange={(e) => setExternalCreatorHandle(e.target.value.trim().replace(/^@+/, ''))}
+                      onChange={(e) => {
+                        manualEditedRef.current.externalCreatorHandle = true;
+                        setExternalCreatorHandle(e.target.value.trim().replace(/^@+/, ''));
+                      }}
                       placeholder="viajerotrujillano"
                       className="w-full text-xs p-2 pl-7 bg-white border border-slate-300 rounded-lg focus:outline-none focus:border-[#E85B49]"
                     />
                   </div>
-                  <p className="text-[10px] text-slate-400">Ejemplo: @viajerotrujillano (sin arroba)</p>
+                  <p className="text-[10px] text-slate-400">Ejemplo: viajerotrujillano (sin arroba)</p>
                 </div>
 
                 <div className="space-y-1">
@@ -901,11 +1482,16 @@ export const VideoEditorModal: React.FC<VideoEditorModalProps> = ({
                   <input
                     type="text"
                     value={externalCreatorDisplayName}
-                    onChange={(e) => setExternalCreatorDisplayName(e.target.value)}
-                    placeholder="Viajero Trujillano Oficial"
+                    onChange={(e) => {
+                      manualEditedRef.current.externalCreatorDisplayName = true;
+                      setExternalCreatorDisplayName(e.target.value);
+                    }}
+                    placeholder="Nombre del autor en la plataforma"
                     className="w-full text-xs p-2 bg-white border border-slate-300 rounded-lg focus:outline-none focus:border-[#E85B49]"
                   />
-                  <p className="text-[10px] text-slate-400">Si se omite, se mostrará el @handle o "Creador de contenido"</p>
+                  <p className="text-[10px] text-slate-400">
+                    Si se omite, se mostrará el @handle real o «Creador no especificado».
+                  </p>
                 </div>
               </div>
             </div>
@@ -923,7 +1509,14 @@ export const VideoEditorModal: React.FC<VideoEditorModalProps> = ({
                 </p>
               </div>
               <span className="text-[11px] font-mono text-slate-500 shrink-0">
-                Mostrando {Math.min(filteredPlaces.length, 30)} de {filteredPlaces.length} destinos
+                {isLoadingPlaces
+                  ? 'Consultando catálogo...'
+                  : placesTotal === 0
+                  ? '0 destinos publicados'
+                  : `Mostrando ${(placesPage - 1) * PLACES_PAGE_SIZE + 1}–${Math.min(
+                      placesPage * PLACES_PAGE_SIZE,
+                      placesTotal
+                    )} de ${placesTotal} destinos`}
               </span>
             </div>
 
@@ -931,7 +1524,7 @@ export const VideoEditorModal: React.FC<VideoEditorModalProps> = ({
             {selectedPlaceIds.length > 0 && (
               <div className="flex flex-wrap gap-1.5 p-2.5 bg-slate-50 border border-slate-200 rounded-xl">
                 {selectedPlaceIds.map((pId) => {
-                  const place = INITIAL_PLACES.find((p) => p.id === pId);
+                  const place = placesCache[pId];
                   const isPrimary = primaryPlaceId === pId;
                   return (
                     <span
@@ -967,7 +1560,7 @@ export const VideoEditorModal: React.FC<VideoEditorModalProps> = ({
                       )}
                       <button
                         type="button"
-                        onClick={() => handleTogglePlace(pId)}
+                        onClick={() => handleRemoveSelectedPlace(pId)}
                         title="Quitar asociación"
                         className="text-slate-400 hover:text-red-500 cursor-pointer ml-0.5"
                       >
@@ -995,7 +1588,10 @@ export const VideoEditorModal: React.FC<VideoEditorModalProps> = ({
               <div className="sm:col-span-3">
                 <select
                   value={placeLocalityFilter}
-                  onChange={(e) => setPlaceLocalityFilter(e.target.value)}
+                  onChange={(e) => {
+                    setPlaceLocalityFilter(e.target.value);
+                    setPlacesPage(1);
+                  }}
                   className="w-full text-xs py-1.5 px-2 bg-white border border-slate-300 rounded-md focus:outline-none focus:border-[#E85B49]"
                 >
                   <option value="ALL">Todas las localidades</option>
@@ -1010,7 +1606,10 @@ export const VideoEditorModal: React.FC<VideoEditorModalProps> = ({
               <div className="sm:col-span-3">
                 <select
                   value={placeCategoryFilter}
-                  onChange={(e) => setPlaceCategoryFilter(e.target.value)}
+                  onChange={(e) => {
+                    setPlaceCategoryFilter(e.target.value);
+                    setPlacesPage(1);
+                  }}
                   className="w-full text-xs py-1.5 px-2 bg-white border border-slate-300 rounded-md focus:outline-none focus:border-[#E85B49]"
                 >
                   {PLACE_FILTER_CATEGORIES.map((cat) => (
@@ -1024,16 +1623,34 @@ export const VideoEditorModal: React.FC<VideoEditorModalProps> = ({
 
             {/* Available Places List */}
             <div className="max-h-48 overflow-y-auto border border-slate-200 rounded-lg divide-y divide-slate-100 bg-white">
-              {filteredPlaces.length === 0 ? (
+              {isLoadingPlaces ? (
+                <div className="p-6 text-center text-xs text-slate-500 flex items-center justify-center gap-2">
+                  <Loader2 className="w-4 h-4 animate-spin text-[#E85B49]" />
+                  <span>Cargando destinos publicados...</span>
+                </div>
+              ) : placesError ? (
+                <div className="p-5 text-center text-xs text-rose-600 space-y-2">
+                  <p>{placesError}</p>
+                  <button
+                    type="button"
+                    onClick={() => setPlacesReloadKey((k) => k + 1)}
+                    className="px-3 py-1 bg-white border border-rose-300 rounded-md text-rose-700 hover:bg-rose-50 font-semibold cursor-pointer"
+                  >
+                    Reintentar
+                  </button>
+                </div>
+              ) : availablePlaces.length === 0 ? (
                 <div className="p-5 text-center text-xs text-slate-400 space-y-1">
-                  <p>No se encontraron lugares con los filtros actuales.</p>
+                  <p>No se encontraron lugares publicados con los filtros actuales.</p>
                   {(placeSearch || placeLocalityFilter !== 'ALL' || placeCategoryFilter !== 'ALL') && (
                     <button
                       type="button"
                       onClick={() => {
                         setPlaceSearch('');
+                        setDebouncedPlaceSearch('');
                         setPlaceLocalityFilter('ALL');
                         setPlaceCategoryFilter('ALL');
+                        setPlacesPage(1);
                       }}
                       className="text-[#E85B49] hover:underline font-semibold text-xs cursor-pointer"
                     >
@@ -1042,13 +1659,13 @@ export const VideoEditorModal: React.FC<VideoEditorModalProps> = ({
                   )}
                 </div>
               ) : (
-                filteredPlaces.slice(0, 40).map((p) => {
+                availablePlaces.map((p) => {
                   const isSelected = selectedPlaceIds.includes(p.id);
                   const isPrimary = primaryPlaceId === p.id;
                   return (
                     <div
                       key={p.id}
-                      onClick={() => handleTogglePlace(p.id)}
+                      onClick={() => handleTogglePlace(p)}
                       className={`px-3 py-2 text-xs flex items-center justify-between cursor-pointer hover:bg-slate-50 transition-colors ${
                         isSelected ? 'bg-amber-50/70 font-medium' : ''
                       }`}
@@ -1100,6 +1717,33 @@ export const VideoEditorModal: React.FC<VideoEditorModalProps> = ({
                 })
               )}
             </div>
+
+            {/* Pagination Footer */}
+            {placesTotalPages > 1 && (
+              <div className="flex items-center justify-between text-[11px] text-slate-600 pt-1">
+                <span>
+                  Página {placesPage} de {placesTotalPages}
+                </span>
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    disabled={placesPage <= 1 || isLoadingPlaces}
+                    onClick={() => setPlacesPage((prev) => Math.max(1, prev - 1))}
+                    className="px-2.5 py-1 bg-white border border-slate-300 rounded-md hover:bg-slate-50 disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer"
+                  >
+                    Anterior
+                  </button>
+                  <button
+                    type="button"
+                    disabled={placesPage >= placesTotalPages || isLoadingPlaces}
+                    onClick={() => setPlacesPage((prev) => Math.min(placesTotalPages, prev + 1))}
+                    className="px-2.5 py-1 bg-white border border-slate-300 rounded-md hover:bg-slate-50 disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer"
+                  >
+                    Siguiente
+                  </button>
+                </div>
+              </div>
+            )}
           </div>
 
           {/* Footer Actions */}
@@ -1114,7 +1758,7 @@ export const VideoEditorModal: React.FC<VideoEditorModalProps> = ({
             </button>
             <button
               type="submit"
-              disabled={isSubmitting || !urlValidation.isValid}
+              disabled={isSubmitting || isCreatingCreator || !urlValidation.isValid}
               className="px-5 py-2 text-xs font-bold text-white bg-[#E85B49] hover:bg-[#d64f3e] disabled:opacity-50 rounded-lg shadow-sm flex items-center gap-1.5 cursor-pointer"
             >
               {isSubmitting ? (
@@ -1129,6 +1773,43 @@ export const VideoEditorModal: React.FC<VideoEditorModalProps> = ({
           </div>
         </form>
       </div>
+
+      <ConfirmationModal
+        isOpen={Boolean(pendingVideoPayload)}
+        title={isEditing ? 'Confirmar actualización de video' : 'Confirmar registro de video'}
+        description={
+          isEditing
+            ? 'Se actualizarán los metadatos, creador y lugares asociados del video. El estado de moderación no será modificado.'
+            : `Se registrará el video en el catálogo editorial con estado "${status === 'APPROVED' ? 'Aprobado' : 'Pendiente'}".`
+        }
+        operationType={isEditing ? 'update' : status === 'APPROVED' ? 'publish' : 'create'}
+        recordName={title.trim()}
+        warningNote={undefined}
+        variant="normal"
+        confirmText={isEditing ? 'Sí, guardar cambios' : 'Sí, registrar video'}
+        cancelText="Seguir editando"
+        isLoading={isSubmitting}
+        onConfirm={executeConfirmedVideoSave}
+        onCancel={() => {
+          if (!isSubmitting) setPendingVideoPayload(null);
+        }}
+      />
+
+      <ConfirmationModal
+        isOpen={Boolean(pendingInlineCreator)}
+        title="Confirmar registro rápido de creador"
+        description="Se creará un nuevo perfil en el directorio de creadores y se vinculará automáticamente a este video."
+        operationType="create"
+        recordName={`${inlineDisplayName.trim()} (@${inlineHandle.trim().replace(/^@+/, '')})`}
+        confirmText="Sí, crear y vincular"
+        cancelText="Cancelar"
+        variant="normal"
+        isLoading={isCreatingCreator}
+        onConfirm={executeConfirmedInlineCreator}
+        onCancel={() => {
+          if (!isCreatingCreator) setPendingInlineCreator(null);
+        }}
+      />
     </div>
   );
 };
