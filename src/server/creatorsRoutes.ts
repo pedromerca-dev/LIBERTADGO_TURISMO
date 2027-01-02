@@ -30,6 +30,7 @@ import {
 } from './rateLimiter.ts';
 
 import { getVideoPreview } from './oembedService.ts';
+import { sanitizePublicVideo, sanitizePublicVideos } from './videoSanitizer.ts';
 
 export const creatorsRouter = Router();
 
@@ -62,22 +63,7 @@ creatorsRouter.get('/oembed', oembedRateLimiter, async (req: Request, res: Respo
   }
 });
 
-/**
- * Sanitizes moderation audit fields from public payloads to prevent data leakage.
- * Internal fields (moderationNotes, moderatedBy, moderatedAt) are only visible
- * to system administrators or the video's authenticated creator.
- */
-function sanitizePublicVideo(video: any, req: Request) {
-  if (!video) return video;
-  const isAdmin = req.user?.role === 'ADMIN';
-  const isAuthor = req.user?.userId === video.userId;
-  if (isAdmin || isAuthor) {
-    return video;
-  }
-  // eslint-disable-next-line @typescript-eslint/no-unused-vars
-  const { moderationNotes, moderatedBy, moderatedAt, ...safe } = video;
-  return safe;
-}
+// Public video sanitization is centralized in ./videoSanitizer.ts
 
 // 1. GET /api/creators/videos - List approved videos with filters
 creatorsRouter.get('/videos', async (req: Request, res: Response) => {
@@ -99,7 +85,7 @@ creatorsRouter.get('/videos', async (req: Request, res: Response) => {
       limit: safeLimit,
     });
 
-    const sanitizedVideos = result.videos.map((v) => sanitizePublicVideo(v, req));
+    const sanitizedVideos = sanitizePublicVideos(result.videos, req);
 
     res.json({
       success: true,
@@ -125,7 +111,7 @@ const handleGetSavedVideos = async (req: Request, res: Response) => {
   const repo = getCreatorsRepository();
   try {
     const videos = await repo.listSavedVideosByUser(req.user.userId);
-    const sanitized = videos.map((v) => sanitizePublicVideo(v, req));
+    const sanitized = sanitizePublicVideos(videos, req);
     res.json({
       success: true,
       data: sanitized,
@@ -166,7 +152,7 @@ creatorsRouter.get('/videos/:id', async (req: Request, res: Response) => {
       isSaved = await repo.isSavedByUser(req.user.userId, video.id);
     }
 
-    const sanitizedVideo = sanitizePublicVideo(video, req);
+    const sanitizedVideo = sanitizePublicVideo(video, req, { allowOwnerPrivateFields: true });
 
     res.json({
       success: true,
@@ -332,7 +318,10 @@ creatorsRouter.get('/profiles/:handle', async (req: Request, res: Response) => {
     }
 
     const videos = await repo.listSubmissionsByCreatorProfileId(profile.id);
-    const approvedVideos = videos.filter((v) => v.status === 'APPROVED');
+    const approvedVideos = sanitizePublicVideos(
+      videos.filter((v) => v.status === 'APPROVED'),
+      req
+    );
 
     res.json({
       success: true,
@@ -430,7 +419,7 @@ creatorsRouter.get('/places/:placeId/videos', async (req: Request, res: Response
     }
 
     const videos = await repo.getVideosForPlace(req.params.placeId);
-    const sanitizedVideos = videos.map((v) => sanitizePublicVideo(v, req));
+    const sanitizedVideos = sanitizePublicVideos(videos, req);
     res.json({
       success: true,
       data: sanitizedVideos,

@@ -1929,4 +1929,23 @@ export class PostgresCreatorsRepository implements IAuthRepository, ICreatorsRep
       totalCreators: creatorCountRes.rows[0]?.count || 0,
     };
   }
+
+  async isAvatarUrlInUse(urlOrKey: string): Promise<boolean> {
+    const needle = (urlOrKey || '').trim();
+    if (!needle) return false;
+    const isScopedKey = needle.startsWith('avatars/');
+    const res = isScopedKey
+      ? await this.pool.query(
+          `SELECT 1 FROM creator_profiles
+           WHERE avatar_url = $1
+              OR RIGHT(SPLIT_PART(SPLIT_PART(avatar_url, '?', 1), '#', 1), LENGTH($2)) = $2
+           LIMIT 1`,
+          [needle, `/${needle}`]
+        )
+      : await this.pool.query(
+          'SELECT 1 FROM creator_profiles WHERE avatar_url = $1 LIMIT 1',
+          [needle]
+        );
+    return res.rows.length > 0;
+  }
 }

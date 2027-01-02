@@ -48772,6 +48772,20 @@ var init_memoryCreatorsRepository = __esm({
         }
         const existing = existingId ? this.creatorProfiles.get(existingId) : void 0;
         const now = (/* @__PURE__ */ new Date()).toISOString();
+        const validateAudience = (val, label) => {
+          if (val === void 0 || val === null) return;
+          if (typeof val !== "number" || !Number.isInteger(val) || val < 0) {
+            throw new Error(`${label} debe ser un n\xFAmero entero mayor o igual a 0`);
+          }
+        };
+        validateAudience(data.tiktokFollowers, "Seguidores de TikTok");
+        validateAudience(data.instagramFollowers, "Seguidores de Instagram");
+        validateAudience(data.youtubeSubscribers, "Suscriptores de YouTube");
+        const nextTiktok = data.tiktokFollowers !== void 0 ? data.tiktokFollowers : existing?.tiktokFollowers ?? null;
+        const nextInstagram = data.instagramFollowers !== void 0 ? data.instagramFollowers : existing?.instagramFollowers ?? null;
+        const nextYoutube = data.youtubeSubscribers !== void 0 ? data.youtubeSubscribers : existing?.youtubeSubscribers ?? null;
+        const audienceChanged = (existing?.tiktokFollowers ?? null) !== nextTiktok || (existing?.instagramFollowers ?? null) !== nextInstagram || (existing?.youtubeSubscribers ?? null) !== nextYoutube;
+        const nextAudienceUpdatedAt = data.audienceUpdatedAt !== void 0 ? data.audienceUpdatedAt : audienceChanged ? nextTiktok !== null || nextInstagram !== null || nextYoutube !== null ? now : null : existing?.audienceUpdatedAt ?? null;
         const profile = {
           id: existing?.id ?? `cp_${Date.now()}_${Math.random().toString(36).substring(2, 8)}`,
           userId: data.userId ?? null,
@@ -48783,10 +48797,10 @@ var init_memoryCreatorsRepository = __esm({
           tiktokUrl: data.tiktokUrl ?? null,
           instagramUrl: data.instagramUrl ?? null,
           youtubeUrl: data.youtubeUrl ?? null,
-          tiktokFollowers: data.tiktokFollowers ?? null,
-          instagramFollowers: data.instagramFollowers ?? null,
-          youtubeSubscribers: data.youtubeSubscribers ?? null,
-          audienceUpdatedAt: data.audienceUpdatedAt ?? null,
+          tiktokFollowers: nextTiktok,
+          instagramFollowers: nextInstagram,
+          youtubeSubscribers: nextYoutube,
+          audienceUpdatedAt: nextAudienceUpdatedAt,
           isPublic: data.isPublic,
           isVerified: data.isVerified ?? existing?.isVerified ?? false,
           totalApprovedVideos: existing?.totalApprovedVideos ?? 0,
@@ -48943,6 +48957,21 @@ var init_memoryCreatorsRepository = __esm({
           totalCreators: this.creatorProfiles.size
         };
       }
+      async isAvatarUrlInUse(urlOrKey) {
+        const needle = (urlOrKey || "").trim();
+        if (!needle) return false;
+        const isScopedKey = needle.startsWith("avatars/");
+        for (const profile of this.creatorProfiles.values()) {
+          const stored = (profile.avatarUrl || "").trim();
+          if (!stored) continue;
+          if (stored === needle) return true;
+          if (isScopedKey) {
+            const cleanStored = stored.split("?")[0].split("#")[0];
+            if (cleanStored.endsWith(`/${needle}`)) return true;
+          }
+        }
+        return false;
+      }
       async testConnection() {
         return Promise.resolve();
       }
@@ -49054,6 +49083,44 @@ function parseModerationLogRow(row) {
     createdAt: row.createdAt instanceof Date ? row.createdAt.toISOString() : String(row.createdAt)
   };
 }
+function normalizeNullableInt(value) {
+  if (value === null || value === void 0 || value === "") return null;
+  const num = Number(value);
+  if (!Number.isFinite(num) || !Number.isInteger(num) || num < 0) return null;
+  return num;
+}
+function validateAudienceCount(value, fieldName) {
+  if (value === void 0) return void 0;
+  if (value === null) return null;
+  if (typeof value !== "number" || !Number.isFinite(value) || !Number.isInteger(value) || value < 0 || value > MAX_PG_INTEGER) {
+    throw new Error(`${fieldName} debe ser un n\xFAmero entero mayor o igual a 0`);
+  }
+  return value;
+}
+function mapCreatorProfileRow(row) {
+  if (!row) return row;
+  return {
+    id: row.id,
+    userId: row.userId ?? null,
+    handle: row.handle,
+    displayName: row.displayName,
+    bio: row.bio ?? null,
+    avatarUrl: row.avatarUrl ?? null,
+    primaryPlatform: row.primaryPlatform,
+    tiktokUrl: row.tiktokUrl ?? null,
+    instagramUrl: row.instagramUrl ?? null,
+    youtubeUrl: row.youtubeUrl ?? null,
+    tiktokFollowers: normalizeNullableInt(row.tiktokFollowers),
+    instagramFollowers: normalizeNullableInt(row.instagramFollowers),
+    youtubeSubscribers: normalizeNullableInt(row.youtubeSubscribers),
+    audienceUpdatedAt: row.audienceUpdatedAt ? row.audienceUpdatedAt instanceof Date ? row.audienceUpdatedAt.toISOString() : String(row.audienceUpdatedAt) : null,
+    isPublic: Boolean(row.isPublic),
+    isVerified: Boolean(row.isVerified),
+    totalApprovedVideos: Number(row.totalApprovedVideos ?? 0),
+    createdAt: row.createdAt instanceof Date ? row.createdAt.toISOString() : String(row.createdAt),
+    updatedAt: row.updatedAt instanceof Date ? row.updatedAt.toISOString() : String(row.updatedAt)
+  };
+}
 function mapVideoSubmissionRow(row) {
   if (!row) return row;
   let metrics = row.externalMetrics;
@@ -49069,16 +49136,35 @@ function mapVideoSubmissionRow(row) {
     externalMetrics: metrics || null,
     externalCreatorHandle: row.externalCreatorHandle || metrics?.creatorHandle || null,
     externalCreatorDisplayName: row.externalCreatorDisplayName || metrics?.creatorDisplayName || null,
-    externalCreatorAvatarUrl: row.externalCreatorAvatarUrl || metrics?.creatorAvatarUrl || null
+    externalCreatorAvatarUrl: row.externalCreatorAvatarUrl || metrics?.creatorAvatarUrl || null,
+    ...Object.prototype.hasOwnProperty.call(row, "tiktokFollowers") ? { tiktokFollowers: normalizeNullableInt(row.tiktokFollowers) } : {},
+    ...Object.prototype.hasOwnProperty.call(row, "instagramFollowers") ? { instagramFollowers: normalizeNullableInt(row.instagramFollowers) } : {},
+    ...Object.prototype.hasOwnProperty.call(row, "youtubeSubscribers") ? { youtubeSubscribers: normalizeNullableInt(row.youtubeSubscribers) } : {}
   };
 }
-var AUDIT_META_PREFIX, AUDIT_META_SUFFIX, PostgresCreatorsRepository;
+var AUDIT_META_PREFIX, AUDIT_META_SUFFIX, MAX_PG_INTEGER, CREATOR_PROFILE_SELECT_COLUMNS, PostgresCreatorsRepository;
 var init_postgresCreatorsRepository = __esm({
   "src/server/repositories/postgresCreatorsRepository.ts"() {
     init_interfaces();
     init_placeRepository();
     AUDIT_META_PREFIX = "__AUDIT_META__:";
     AUDIT_META_SUFFIX = ":__AUDIT_END__";
+    MAX_PG_INTEGER = 2147483647;
+    CREATOR_PROFILE_SELECT_COLUMNS = `id, user_id as "userId", handle, display_name as "displayName",
+  bio, avatar_url as "avatarUrl",
+  primary_platform as "primaryPlatform",
+  tiktok_url as "tiktokUrl",
+  instagram_url as "instagramUrl",
+  youtube_url as "youtubeUrl",
+  tiktok_followers as "tiktokFollowers",
+  instagram_followers as "instagramFollowers",
+  youtube_subscribers as "youtubeSubscribers",
+  audience_updated_at as "audienceUpdatedAt",
+  is_public as "isPublic",
+  is_verified as "isVerified",
+  total_approved_videos as "totalApprovedVideos",
+  created_at as "createdAt",
+  updated_at as "updatedAt"`;
     PostgresCreatorsRepository = class {
       constructor(connectionString) {
         this.pool = new Pool({
@@ -49544,6 +49630,9 @@ var init_postgresCreatorsRepository = __esm({
               cp.display_name as "creatorDisplayName",
               cp.handle as "creatorHandle",
               cp.avatar_url as "creatorAvatarUrl",
+              cp.tiktok_followers as "tiktokFollowers",
+              cp.instagram_followers as "instagramFollowers",
+              cp.youtube_subscribers as "youtubeSubscribers",
               u.name as "userName"
        FROM video_submissions vs
        LEFT JOIN creator_profiles cp ON cp.id = vs.creator_profile_id
@@ -49964,6 +50053,9 @@ var init_postgresCreatorsRepository = __esm({
               cp.display_name as "creatorDisplayName",
               cp.handle as "creatorHandle",
               cp.avatar_url as "creatorAvatarUrl",
+              cp.tiktok_followers as "tiktokFollowers",
+              cp.instagram_followers as "instagramFollowers",
+              cp.youtube_subscribers as "youtubeSubscribers",
               u.name as "userName"
        FROM video_submissions vs
        INNER JOIN video_places vp ON vp.video_id = vs.id
@@ -49977,74 +50069,53 @@ var init_postgresCreatorsRepository = __esm({
       }
       async findCreatorProfileByUserId(userId) {
         const res = await this.pool.query(
-          `SELECT id, user_id as "userId", handle, display_name as "displayName",
-              bio, avatar_url as "avatarUrl",
-              primary_platform as "primaryPlatform",
-              tiktok_url as "tiktokUrl",
-              instagram_url as "instagramUrl",
-              youtube_url as "youtubeUrl",
-              is_public as "isPublic",
-              is_verified as "isVerified",
-              total_approved_videos as "totalApprovedVideos",
-              created_at as "createdAt",
-              updated_at as "updatedAt"
+          `SELECT ${CREATOR_PROFILE_SELECT_COLUMNS}
        FROM creator_profiles
        WHERE user_id = $1
        LIMIT 1`,
           [userId]
         );
-        return res.rows[0] || null;
+        return res.rows[0] ? mapCreatorProfileRow(res.rows[0]) : null;
       }
       async findCreatorProfileById(id) {
         const res = await this.pool.query(
-          `SELECT id, user_id as "userId", handle, display_name as "displayName",
-              bio, avatar_url as "avatarUrl",
-              primary_platform as "primaryPlatform",
-              tiktok_url as "tiktokUrl",
-              instagram_url as "instagramUrl",
-              youtube_url as "youtubeUrl",
-              is_public as "isPublic",
-              is_verified as "isVerified",
-              total_approved_videos as "totalApprovedVideos",
-              created_at as "createdAt",
-              updated_at as "updatedAt"
+          `SELECT ${CREATOR_PROFILE_SELECT_COLUMNS}
        FROM creator_profiles
        WHERE id = $1
        LIMIT 1`,
           [id]
         );
-        return res.rows[0] || null;
+        return res.rows[0] ? mapCreatorProfileRow(res.rows[0]) : null;
       }
       async findCreatorProfileByHandle(handle) {
         const res = await this.pool.query(
-          `SELECT id, user_id as "userId", handle, display_name as "displayName",
-              bio, avatar_url as "avatarUrl",
-              primary_platform as "primaryPlatform",
-              tiktok_url as "tiktokUrl",
-              instagram_url as "instagramUrl",
-              youtube_url as "youtubeUrl",
-              is_public as "isPublic",
-              is_verified as "isVerified",
-              total_approved_videos as "totalApprovedVideos",
-              created_at as "createdAt",
-              updated_at as "updatedAt"
+          `SELECT ${CREATOR_PROFILE_SELECT_COLUMNS}
        FROM creator_profiles
        WHERE LOWER(handle) = LOWER($1)
        LIMIT 1`,
           [handle]
         );
-        return res.rows[0] || null;
+        return res.rows[0] ? mapCreatorProfileRow(res.rows[0]) : null;
       }
       // Mantiene la compatibilidad con perfiles vinculados a una cuenta.
       async saveCreatorProfile(data) {
         const id = `cp_${Date.now()}_${Math.random().toString(36).substring(2, 8)}`;
+        const hasTiktok = data.tiktokFollowers !== void 0;
+        const hasInstagram = data.instagramFollowers !== void 0;
+        const hasYoutube = data.youtubeSubscribers !== void 0;
+        const hasAudienceUpdatedAt = data.audienceUpdatedAt !== void 0;
+        const tiktokFollowers = hasTiktok ? validateAudienceCount(data.tiktokFollowers, "Seguidores de TikTok") ?? null : null;
+        const instagramFollowers = hasInstagram ? validateAudienceCount(data.instagramFollowers, "Seguidores de Instagram") ?? null : null;
+        const youtubeSubscribers = hasYoutube ? validateAudienceCount(data.youtubeSubscribers, "Suscriptores de YouTube") ?? null : null;
+        const audienceUpdatedAt = hasAudienceUpdatedAt ? data.audienceUpdatedAt ?? null : tiktokFollowers !== null || instagramFollowers !== null || youtubeSubscribers !== null ? (/* @__PURE__ */ new Date()).toISOString() : null;
         const res = await this.pool.query(
           `INSERT INTO creator_profiles (
         id, user_id, handle, display_name, bio, avatar_url,
         primary_platform, tiktok_url, instagram_url, youtube_url,
+        tiktok_followers, instagram_followers, youtube_subscribers, audience_updated_at,
         is_public, is_verified
       )
-      VALUES ($1, $2, LOWER($3), $4, $5, $6, $7, $8, $9, $10, $11, $12)
+      VALUES ($1, $2, LOWER($3), $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
       ON CONFLICT (user_id) WHERE user_id IS NOT NULL
       DO UPDATE SET
         handle = EXCLUDED.handle,
@@ -50055,21 +50126,21 @@ var init_postgresCreatorsRepository = __esm({
         tiktok_url = EXCLUDED.tiktok_url,
         instagram_url = EXCLUDED.instagram_url,
         youtube_url = EXCLUDED.youtube_url,
+        tiktok_followers = CASE WHEN $17::boolean THEN EXCLUDED.tiktok_followers ELSE creator_profiles.tiktok_followers END,
+        instagram_followers = CASE WHEN $18::boolean THEN EXCLUDED.instagram_followers ELSE creator_profiles.instagram_followers END,
+        youtube_subscribers = CASE WHEN $19::boolean THEN EXCLUDED.youtube_subscribers ELSE creator_profiles.youtube_subscribers END,
+        audience_updated_at = CASE
+          WHEN $20::boolean THEN EXCLUDED.audience_updated_at
+          WHEN ($17::boolean AND EXCLUDED.tiktok_followers IS DISTINCT FROM creator_profiles.tiktok_followers)
+            OR ($18::boolean AND EXCLUDED.instagram_followers IS DISTINCT FROM creator_profiles.instagram_followers)
+            OR ($19::boolean AND EXCLUDED.youtube_subscribers IS DISTINCT FROM creator_profiles.youtube_subscribers)
+          THEN NOW()
+          ELSE creator_profiles.audience_updated_at
+        END,
         is_public = EXCLUDED.is_public,
         is_verified = EXCLUDED.is_verified,
         updated_at = NOW()
-      RETURNING id, user_id as "userId", handle,
-                display_name as "displayName", bio,
-                avatar_url as "avatarUrl",
-                primary_platform as "primaryPlatform",
-                tiktok_url as "tiktokUrl",
-                instagram_url as "instagramUrl",
-                youtube_url as "youtubeUrl",
-                is_public as "isPublic",
-                is_verified as "isVerified",
-                total_approved_videos as "totalApprovedVideos",
-                created_at as "createdAt",
-                updated_at as "updatedAt"`,
+      RETURNING ${CREATOR_PROFILE_SELECT_COLUMNS}`,
           [
             id,
             data.userId,
@@ -50081,34 +50152,37 @@ var init_postgresCreatorsRepository = __esm({
             data.tiktokUrl ?? null,
             data.instagramUrl ?? null,
             data.youtubeUrl ?? null,
+            tiktokFollowers,
+            instagramFollowers,
+            youtubeSubscribers,
+            audienceUpdatedAt,
             data.isPublic,
-            data.isVerified ?? false
+            data.isVerified ?? false,
+            hasTiktok,
+            hasInstagram,
+            hasYoutube,
+            hasAudienceUpdatedAt
           ]
         );
-        return res.rows[0];
+        return mapCreatorProfileRow(res.rows[0]);
       }
       // Crea un creador independiente, sin cuenta de usuario obligatoria.
       async createCreatorProfile(data) {
         const id = `cp_${Date.now()}_${Math.random().toString(36).substring(2, 8)}`;
+        const tiktokFollowers = validateAudienceCount(data.tiktokFollowers, "Seguidores de TikTok") ?? null;
+        const instagramFollowers = validateAudienceCount(data.instagramFollowers, "Seguidores de Instagram") ?? null;
+        const youtubeSubscribers = validateAudienceCount(data.youtubeSubscribers, "Suscriptores de YouTube") ?? null;
+        const hasAudienceValues = tiktokFollowers !== null || instagramFollowers !== null || youtubeSubscribers !== null;
+        const audienceUpdatedAt = data.audienceUpdatedAt !== void 0 ? data.audienceUpdatedAt : hasAudienceValues ? (/* @__PURE__ */ new Date()).toISOString() : null;
         const res = await this.pool.query(
           `INSERT INTO creator_profiles (
         id, user_id, handle, display_name, bio, avatar_url,
         primary_platform, tiktok_url, instagram_url, youtube_url,
+        tiktok_followers, instagram_followers, youtube_subscribers, audience_updated_at,
         is_public, is_verified
       )
-      VALUES ($1, $2, LOWER($3), $4, $5, $6, $7, $8, $9, $10, $11, $12)
-      RETURNING id, user_id as "userId", handle,
-                display_name as "displayName", bio,
-                avatar_url as "avatarUrl",
-                primary_platform as "primaryPlatform",
-                tiktok_url as "tiktokUrl",
-                instagram_url as "instagramUrl",
-                youtube_url as "youtubeUrl",
-                is_public as "isPublic",
-                is_verified as "isVerified",
-                total_approved_videos as "totalApprovedVideos",
-                created_at as "createdAt",
-                updated_at as "updatedAt"`,
+      VALUES ($1, $2, LOWER($3), $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
+      RETURNING ${CREATOR_PROFILE_SELECT_COLUMNS}`,
           [
             id,
             data.userId ?? null,
@@ -50120,14 +50194,27 @@ var init_postgresCreatorsRepository = __esm({
             data.tiktokUrl ?? null,
             data.instagramUrl ?? null,
             data.youtubeUrl ?? null,
+            tiktokFollowers,
+            instagramFollowers,
+            youtubeSubscribers,
+            audienceUpdatedAt,
             data.isPublic,
             data.isVerified ?? false
           ]
         );
-        return res.rows[0];
+        return mapCreatorProfileRow(res.rows[0]);
       }
       // Actualiza un creador por su ID, nunca por el usuario administrador.
       async updateCreatorProfile(id, data) {
+        if (data.tiktokFollowers !== void 0) {
+          validateAudienceCount(data.tiktokFollowers, "Seguidores de TikTok");
+        }
+        if (data.instagramFollowers !== void 0) {
+          validateAudienceCount(data.instagramFollowers, "Seguidores de Instagram");
+        }
+        if (data.youtubeSubscribers !== void 0) {
+          validateAudienceCount(data.youtubeSubscribers, "Suscriptores de YouTube");
+        }
         const columnMap = {
           userId: "user_id",
           handle: "handle",
@@ -50138,6 +50225,10 @@ var init_postgresCreatorsRepository = __esm({
           tiktokUrl: "tiktok_url",
           instagramUrl: "instagram_url",
           youtubeUrl: "youtube_url",
+          tiktokFollowers: "tiktok_followers",
+          instagramFollowers: "instagram_followers",
+          youtubeSubscribers: "youtube_subscribers",
+          audienceUpdatedAt: "audience_updated_at",
           isPublic: "is_public",
           isVerified: "is_verified"
         };
@@ -50161,44 +50252,27 @@ var init_postgresCreatorsRepository = __esm({
           `UPDATE creator_profiles
        SET ${setClauses.join(", ")}
        WHERE id = $${params.length}
-       RETURNING id, user_id as "userId", handle,
-                 display_name as "displayName", bio,
-                 avatar_url as "avatarUrl",
-                 primary_platform as "primaryPlatform",
-                 tiktok_url as "tiktokUrl",
-                 instagram_url as "instagramUrl",
-                 youtube_url as "youtubeUrl",
-                 is_public as "isPublic",
-                 is_verified as "isVerified",
-                 total_approved_videos as "totalApprovedVideos",
-                 created_at as "createdAt",
-                 updated_at as "updatedAt"`,
+       RETURNING ${CREATOR_PROFILE_SELECT_COLUMNS}`,
           params
         );
-        return res.rows[0] || null;
+        return res.rows[0] ? mapCreatorProfileRow(res.rows[0]) : null;
       }
       async listPublicCreators() {
         const res = await this.pool.query(
-          `SELECT id, user_id as "userId", handle, display_name as "displayName", bio, avatar_url as "avatarUrl",
-              primary_platform as "primaryPlatform", tiktok_url as "tiktokUrl", instagram_url as "instagramUrl",
-              youtube_url as "youtubeUrl", is_public as "isPublic", is_verified as "isVerified",
-              total_approved_videos as "totalApprovedVideos", created_at as "createdAt", updated_at as "updatedAt"
+          `SELECT ${CREATOR_PROFILE_SELECT_COLUMNS}
        FROM creator_profiles
        WHERE is_public = TRUE
        ORDER BY total_approved_videos DESC, created_at DESC`
         );
-        return res.rows;
+        return res.rows.map(mapCreatorProfileRow);
       }
       async listAllCreators() {
         const res = await this.pool.query(
-          `SELECT id, user_id as "userId", handle, display_name as "displayName", bio, avatar_url as "avatarUrl",
-              primary_platform as "primaryPlatform", tiktok_url as "tiktokUrl", instagram_url as "instagramUrl",
-              youtube_url as "youtubeUrl", is_public as "isPublic", is_verified as "isVerified",
-              total_approved_videos as "totalApprovedVideos", created_at as "createdAt", updated_at as "updatedAt"
+          `SELECT ${CREATOR_PROFILE_SELECT_COLUMNS}
        FROM creator_profiles
        ORDER BY total_approved_videos DESC, created_at DESC`
         );
-        return res.rows;
+        return res.rows.map(mapCreatorProfileRow);
       }
       async queryAdminCreators(filters = {}) {
         const page = Math.max(1, Math.floor(Number(filters.page) || 1));
@@ -50272,10 +50346,7 @@ var init_postgresCreatorsRepository = __esm({
         const limitIdx = dataParams.length - 1;
         const offsetIdx = dataParams.length;
         const dataRes = await this.pool.query(
-          `SELECT id, user_id as "userId", handle, display_name as "displayName", bio, avatar_url as "avatarUrl",
-              primary_platform as "primaryPlatform", tiktok_url as "tiktokUrl", instagram_url as "instagramUrl",
-              youtube_url as "youtubeUrl", is_public as "isPublic", is_verified as "isVerified",
-              total_approved_videos as "totalApprovedVideos", created_at as "createdAt", updated_at as "updatedAt"
+          `SELECT ${CREATOR_PROFILE_SELECT_COLUMNS}
        FROM creator_profiles
        ${whereClause}
        ${orderByClause}
@@ -50284,7 +50355,7 @@ var init_postgresCreatorsRepository = __esm({
         );
         const summaryRow = summaryRes.rows[0] || {};
         return {
-          creators: dataRes.rows,
+          creators: dataRes.rows.map(mapCreatorProfileRow),
           total,
           page,
           limit,
@@ -50424,6 +50495,22 @@ var init_postgresCreatorsRepository = __esm({
           totalCreators: creatorCountRes.rows[0]?.count || 0
         };
       }
+      async isAvatarUrlInUse(urlOrKey) {
+        const needle = (urlOrKey || "").trim();
+        if (!needle) return false;
+        const isScopedKey = needle.startsWith("avatars/");
+        const res = isScopedKey ? await this.pool.query(
+          `SELECT 1 FROM creator_profiles
+           WHERE avatar_url = $1
+              OR RIGHT(SPLIT_PART(SPLIT_PART(avatar_url, '?', 1), '#', 1), LENGTH($2)) = $2
+           LIMIT 1`,
+          [needle, `/${needle}`]
+        ) : await this.pool.query(
+          "SELECT 1 FROM creator_profiles WHERE avatar_url = $1 LIMIT 1",
+          [needle]
+        );
+        return res.rows.length > 0;
+      }
     };
   }
 });
@@ -50472,7 +50559,7 @@ var init_dbPool = __esm({
 });
 
 // src/server/repositories/postgresPlaceRepository.ts
-import crypto2 from "crypto";
+import crypto3 from "crypto";
 function calculateDistanceMeters2(lat1, lon1, lat2, lon2) {
   const R = 6371e3;
   const \u03C61 = lat1 * Math.PI / 180;
@@ -51095,7 +51182,7 @@ var init_postgresPlaceRepository = __esm({
               id, place_id, source_id, external_id, raw_data_ref, last_synced_at, created_at
             ) VALUES ($1, $2, $3, $4, $5, NOW(), NOW())`,
                 [
-                  `src_${id}_${i}_${crypto2.randomBytes(3).toString("hex")}`,
+                  `src_${id}_${i}_${crypto3.randomBytes(3).toString("hex")}`,
                   id,
                   source.sourceId,
                   source.externalId,
@@ -51111,7 +51198,7 @@ var init_postgresPlaceRepository = __esm({
           previous_data, new_data, change_summary, created_at
         ) VALUES ($1, $2, $3, $4, $5, $6, NULL, $7, $8, NOW())`,
             [
-              `audit_${Date.now()}_${crypto2.randomBytes(3).toString("hex")}`,
+              `audit_${Date.now()}_${crypto3.randomBytes(3).toString("hex")}`,
               id,
               isCreateSystem ? "SYSTEM" : "ADMIN",
               isCreateSystem ? null : adminUserId,
@@ -51240,14 +51327,14 @@ var init_postgresPlaceRepository = __esm({
                   ]
                 );
               } else {
-                let newId = candidateId && !usedIdsInPayload.has(candidateId) ? candidateId : `img_${id}_${Date.now()}_${i}_${crypto2.randomBytes(3).toString("hex")}`;
+                let newId = candidateId && !usedIdsInPayload.has(candidateId) ? candidateId : `img_${id}_${Date.now()}_${i}_${crypto3.randomBytes(3).toString("hex")}`;
                 if (candidateId) {
                   const collisionCheck = await client.query(
                     "SELECT place_id FROM place_images WHERE id = $1",
                     [newId]
                   );
                   if (collisionCheck.rows.length > 0) {
-                    newId = `img_${id}_${Date.now()}_${i}_${crypto2.randomBytes(3).toString("hex")}`;
+                    newId = `img_${id}_${Date.now()}_${i}_${crypto3.randomBytes(3).toString("hex")}`;
                   }
                 }
                 usedIdsInPayload.add(newId);
@@ -51307,7 +51394,7 @@ var init_postgresPlaceRepository = __esm({
               id, place_id, source_id, external_id, raw_data_ref, last_synced_at, created_at
             ) VALUES ($1, $2, $3, $4, $5, NOW(), NOW())`,
                 [
-                  `src_${id}_${i}_${crypto2.randomBytes(3).toString("hex")}`,
+                  `src_${id}_${i}_${crypto3.randomBytes(3).toString("hex")}`,
                   id,
                   source.sourceId,
                   source.externalId,
@@ -51322,7 +51409,7 @@ var init_postgresPlaceRepository = __esm({
           previous_data, new_data, change_summary, created_at
         ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, NOW())`,
             [
-              `audit_${Date.now()}_${crypto2.randomBytes(3).toString("hex")}`,
+              `audit_${Date.now()}_${crypto3.randomBytes(3).toString("hex")}`,
               id,
               isUpdateSystem ? "SYSTEM" : "ADMIN",
               resolvedUserId,
@@ -51367,7 +51454,7 @@ var init_postgresPlaceRepository = __esm({
           previous_data, new_data, change_summary, created_at
         ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, NOW())`,
             [
-              `audit_${Date.now()}_${crypto2.randomBytes(3).toString("hex")}`,
+              `audit_${Date.now()}_${crypto3.randomBytes(3).toString("hex")}`,
               id,
               isStatusSystem ? "SYSTEM" : "ADMIN",
               resolvedUserId,
@@ -51418,7 +51505,7 @@ var init_postgresPlaceRepository = __esm({
           previous_data, new_data, change_summary, created_at
         ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, NOW())`,
             [
-              `audit_${Date.now()}_${crypto2.randomBytes(3).toString("hex")}`,
+              `audit_${Date.now()}_${crypto3.randomBytes(3).toString("hex")}`,
               id,
               isVerifySystem ? "SYSTEM" : "ADMIN",
               resolvedUserId,
@@ -51511,35 +51598,162 @@ var init_postgresPlaceRepository = __esm({
         return this.mergeDuplicatesAsync(primaryId, duplicateIds, adminUserId, adminName);
       }
       /**
+       * Checks whether an actor identifier follows the application's user ID conventions (`usr_*` or `user_*`).
+       */
+      isRecognizedUserId(userId) {
+        if (!userId || userId === "system") return false;
+        return userId.startsWith("usr_") || userId.startsWith("user_");
+      }
+      /**
+       * Loads a complete place aggregate using an active transaction client so all reads
+       * stay within the same PostgreSQL snapshot/transaction.
+       */
+      async getPlaceByIdWithClient(client, id, forUpdate = false) {
+        const lockClause = forUpdate ? " FOR UPDATE" : "";
+        const res = await client.query(`SELECT * FROM places WHERE id = $1${lockClause}`, [id]);
+        if (res.rows.length === 0) return null;
+        const row = res.rows[0];
+        const imgRes = await client.query(
+          "SELECT * FROM place_images WHERE place_id = $1 ORDER BY order_index ASC",
+          [id]
+        );
+        const images = imgRes.rows.map((img) => ({
+          id: img.id,
+          url: img.url,
+          caption: img.caption || void 0,
+          author: img.author || void 0,
+          license: img.license || void 0,
+          isCover: Boolean(img.is_cover)
+        }));
+        const srcRes = await client.query("SELECT * FROM place_sources WHERE place_id = $1", [id]);
+        const sources = srcRes.rows.map((s) => ({
+          placeId: s.place_id,
+          sourceId: s.source_id,
+          externalId: s.external_id,
+          rawDataRef: s.raw_data_ref || void 0,
+          lastSyncedAt: s.last_synced_at ? new Date(s.last_synced_at).toISOString() : (/* @__PURE__ */ new Date()).toISOString()
+        }));
+        const hrsRes = await client.query("SELECT * FROM place_opening_hours WHERE place_id = $1", [id]);
+        const hours = hrsRes.rows.map((h) => ({
+          dayOfWeek: h.day_of_week,
+          openTime: h.open_time,
+          closeTime: h.close_time,
+          isClosed: Boolean(h.is_closed)
+        }));
+        return this.mapRowToPlace(row, images, sources, hours);
+      }
+      /**
+       * Resolves the acting admin against `users` inside the active transaction,
+       * supporting both `usr_*` and legacy `user_*` identifiers without risking FK errors.
+       */
+      async resolveMergeActorWithClient(client, adminUserId, adminName) {
+        const trimmedId = (adminUserId || "").trim();
+        const trimmedName = (adminName || "").trim();
+        if (!this.isRecognizedUserId(trimmedId)) {
+          return {
+            actorType: "SYSTEM",
+            resolvedUserId: null,
+            resolvedAdminName: trimmedName || "Sistema LibertadGO"
+          };
+        }
+        const userRes = await client.query("SELECT id, name FROM users WHERE id = $1 LIMIT 1", [trimmedId]);
+        const matchedUser = userRes.rows[0];
+        return {
+          actorType: "ADMIN",
+          resolvedUserId: matchedUser?.id ?? null,
+          resolvedAdminName: trimmedName || matchedUser?.name || "Administrador"
+        };
+      }
+      /**
+       * Reassigns video_places associations from a duplicate place to the surviving primary place
+       * inside the active transaction, resolving UNIQUE(video_id, place_id) conflicts and
+       * preserving `is_primary` whenever applicable.
+       */
+      async reassignVideoPlacesWithClient(client, primaryId, dupId) {
+        const dupLinksRes = await client.query(
+          "SELECT id, video_id, is_primary, notes FROM video_places WHERE place_id = $1 ORDER BY video_id ASC FOR UPDATE",
+          [dupId]
+        );
+        let reassigned = 0;
+        let mergedConflicts = 0;
+        for (const dupLink of dupLinksRes.rows) {
+          const existingPrimaryRes = await client.query(
+            "SELECT id, is_primary, notes FROM video_places WHERE video_id = $1 AND place_id = $2 FOR UPDATE",
+            [dupLink.video_id, primaryId]
+          );
+          if (existingPrimaryRes.rows.length > 0) {
+            const primaryLink = existingPrimaryRes.rows[0];
+            const shouldPromotePrimary = Boolean(dupLink.is_primary) && !Boolean(primaryLink.is_primary);
+            const shouldMergeNotes = !primaryLink.notes && Boolean(dupLink.notes);
+            if (shouldPromotePrimary || shouldMergeNotes) {
+              await client.query(
+                `UPDATE video_places
+             SET is_primary = $1,
+                 notes = COALESCE(notes, $2)
+             WHERE id = $3`,
+                [
+                  shouldPromotePrimary ? true : Boolean(primaryLink.is_primary),
+                  dupLink.notes || null,
+                  primaryLink.id
+                ]
+              );
+            }
+            await client.query("DELETE FROM video_places WHERE id = $1", [dupLink.id]);
+            mergedConflicts++;
+          } else {
+            await client.query(
+              "UPDATE video_places SET place_id = $1 WHERE id = $2",
+              [primaryId, dupLink.id]
+            );
+            reassigned++;
+          }
+        }
+        return { reassigned, mergedConflicts };
+      }
+      /**
        * ATOMIC TRANSACTION:
-       * BEGIN -> copy non-duplicate images and sources -> append tags -> archive duplicates -> record audit logs -> COMMIT.
+       * BEGIN -> lock involved places (FOR UPDATE) -> resolve actor -> copy non-duplicate images
+       * and sources -> reassign video_places (preserving is_primary & handling conflicts) ->
+       * archive duplicates -> record audit logs -> COMMIT.
        * On any failure -> ROLLBACK.
        */
       async mergeDuplicatesAsync(primaryId, duplicateIds, adminUserId, adminName) {
         const client = await this.pool.connect();
         try {
           await client.query("BEGIN");
-          const primary = await this.getPlaceByIdAsync(primaryId);
+          const uniqueDupIds = Array.from(
+            new Set(duplicateIds.map((id) => (id || "").trim()).filter((id) => id && id !== primaryId))
+          );
+          const lockIds = Array.from(/* @__PURE__ */ new Set([primaryId, ...uniqueDupIds])).sort();
+          await client.query(
+            "SELECT id FROM places WHERE id = ANY($1::text[]) ORDER BY id ASC FOR UPDATE",
+            [lockIds]
+          );
+          const primary = await this.getPlaceByIdWithClient(client, primaryId);
           if (!primary) {
             throw new Error(`Lugar principal ${primaryId} no encontrado`);
           }
-          const isMergeSystem = !adminUserId || adminUserId === "system" || !adminUserId.startsWith("user_");
-          const resolvedUserId = isMergeSystem ? null : adminUserId;
-          const resolvedAdminName = adminName || (isMergeSystem ? "Sistema LibertadGO" : "Administrador");
+          const { actorType, resolvedUserId, resolvedAdminName } = await this.resolveMergeActorWithClient(
+            client,
+            adminUserId,
+            adminName
+          );
+          const knownImageUrls = new Set(primary.images.map((pi) => pi.url));
           let mergedCount = 0;
-          for (const dupId of duplicateIds) {
-            if (dupId === primaryId) continue;
-            const dup = await this.getPlaceByIdAsync(dupId);
+          let totalVideosReassigned = 0;
+          let totalVideoConflictsMerged = 0;
+          for (const dupId of uniqueDupIds) {
+            const dup = await this.getPlaceByIdWithClient(client, dupId);
             if (!dup) continue;
             for (const img of dup.images) {
-              if (!primary.images.some((pi) => pi.url === img.url)) {
+              if (!knownImageUrls.has(img.url)) {
                 await client.query(
                   `INSERT INTO place_images (
                 id, place_id, url, caption, author, license, is_cover, order_index, created_at
               ) VALUES ($1, $2, $3, $4, $5, $6, FALSE, 99, NOW())
               ON CONFLICT DO NOTHING`,
                   [
-                    `img_mrg_${Date.now()}_${Math.random().toString(36).substring(2, 5)}`,
+                    `img_mrg_${Date.now()}_${crypto3.randomBytes(3).toString("hex")}`,
                     primaryId,
                     img.url,
                     img.caption || null,
@@ -51547,6 +51761,7 @@ var init_postgresPlaceRepository = __esm({
                     img.license || null
                   ]
                 );
+                knownImageUrls.add(img.url);
               }
             }
             for (const src of dup.sources) {
@@ -51556,7 +51771,7 @@ var init_postgresPlaceRepository = __esm({
             ) VALUES ($1, $2, $3, $4, $5, NOW(), NOW())
             ON CONFLICT DO NOTHING`,
                 [
-                  `src_mrg_${Date.now()}_${Math.random().toString(36).substring(2, 5)}`,
+                  `src_mrg_${Date.now()}_${crypto3.randomBytes(3).toString("hex")}`,
                   primaryId,
                   src.sourceId,
                   src.externalId,
@@ -51564,53 +51779,61 @@ var init_postgresPlaceRepository = __esm({
                 ]
               );
             }
+            const videoResult = await this.reassignVideoPlacesWithClient(client, primaryId, dupId);
+            totalVideosReassigned += videoResult.reassigned;
+            totalVideoConflictsMerged += videoResult.mergedConflicts;
             await client.query(
               `UPDATE places SET status = 'ARCHIVED', updated_by = $1, updated_at = NOW() WHERE id = $2`,
               [resolvedUserId, dupId]
             );
+            const videoNote = videoResult.reassigned > 0 || videoResult.mergedConflicts > 0 ? ` Se reasignaron ${videoResult.reassigned} vinculaciones de video y se consolidaron ${videoResult.mergedConflicts} conflictos.` : "";
             await client.query(
               `INSERT INTO place_audit_log (
             id, place_id, actor_type, admin_user_id, admin_name, action,
             previous_data, new_data, change_summary, created_at
           ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, NOW())`,
               [
-                `audit_${Date.now()}_${crypto2.randomBytes(3).toString("hex")}`,
+                `audit_${Date.now()}_${crypto3.randomBytes(3).toString("hex")}`,
                 dupId,
-                isMergeSystem ? "SYSTEM" : "ADMIN",
+                actorType,
                 resolvedUserId,
                 resolvedAdminName,
                 "ARCHIVE",
                 JSON.stringify({ status: dup.status }),
                 JSON.stringify({ status: "ARCHIVED" }),
-                `Lugar archivado por fusi\xF3n hacia el lugar principal "${primary.name}" (${primary.id}).`
+                `Lugar archivado por fusi\xF3n hacia el lugar principal "${primary.name}" (${primary.id}).${videoNote}`
               ]
             );
             mergedCount++;
           }
+          const primaryVideoSummary = totalVideosReassigned > 0 || totalVideoConflictsMerged > 0 ? ` Videos reasignados: ${totalVideosReassigned}; conflictos consolidados: ${totalVideoConflictsMerged}.` : "";
           await client.query(
             `INSERT INTO place_audit_log (
           id, place_id, actor_type, admin_user_id, admin_name, action,
           previous_data, new_data, change_summary, created_at
         ) VALUES ($1, $2, $3, $4, $5, $6, NULL, NULL, $7, NOW())`,
             [
-              `audit_${Date.now()}_${crypto2.randomBytes(3).toString("hex")}`,
+              `audit_${Date.now()}_${crypto3.randomBytes(3).toString("hex")}`,
               primaryId,
-              isMergeSystem ? "SYSTEM" : "ADMIN",
+              actorType,
               resolvedUserId,
               resolvedAdminName,
               "MERGE",
-              `Fusi\xF3n at\xF3mica exitosa: se integraron ${mergedCount} lugares duplicados hacia "${primary.name}".`
+              `Fusi\xF3n at\xF3mica exitosa: se integraron ${mergedCount} lugares duplicados hacia "${primary.name}".${primaryVideoSummary}`
             ]
           );
+          const updatedPrimary = await this.getPlaceByIdWithClient(client, primaryId);
           await client.query("COMMIT");
-          const updatedPrimary = await this.getPlaceByIdAsync(primaryId);
           return {
             success: true,
             primaryPlace: updatedPrimary,
             mergedCount
           };
         } catch (err) {
-          await client.query("ROLLBACK");
+          try {
+            await client.query("ROLLBACK");
+          } catch {
+          }
           throw err;
         } finally {
           client.release();
@@ -52281,7 +52504,7 @@ var init_geminiService = __esm({
 // server.ts
 import "dotenv/config";
 import fs2 from "fs";
-import express2 from "express";
+import express3 from "express";
 import helmet from "helmet";
 import { createServer as createViteServer } from "vite";
 import path2 from "path";
@@ -52292,6 +52515,7 @@ import { Router as Router5 } from "express";
 
 // src/server/repository.ts
 init_initialPlaces();
+import crypto2 from "crypto";
 
 // src/data/initialCampaigns.ts
 var INITIAL_CAMPAIGNS = [
@@ -52651,10 +52875,14 @@ function calculateOptionalTripDates(startDateStr, endDateStr) {
 init_placeRepository();
 var MAX_IN_MEMORY_ITINERARIES = 500;
 var MAX_IN_MEMORY_CAMPAIGNS = 200;
+function hashItineraryToken(token) {
+  return crypto2.createHash("sha256").update(token).digest();
+}
 var CatalogRepository = class {
   constructor() {
     this.places = /* @__PURE__ */ new Map();
     this.itineraries = /* @__PURE__ */ new Map();
+    this.itineraryAuth = /* @__PURE__ */ new Map();
     this.campaigns = /* @__PURE__ */ new Map();
     this.submissionVotes = /* @__PURE__ */ new Map();
     for (const place of INITIAL_PLACES) {
@@ -52702,8 +52930,9 @@ var CatalogRepository = class {
     if (!duration.isValid) {
       return { error: duration.error || "Fechas de viaje inv\xE1lidas" };
     }
-    const id = `trip_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`;
+    const id = `trip_${Date.now()}_${crypto2.randomBytes(4).toString("hex")}`;
     const title = params.title?.trim() || `Viaje a ${locality.name}`;
+    const editToken = crypto2.randomBytes(32).toString("base64url");
     const newItinerary = {
       id,
       title,
@@ -52724,10 +52953,37 @@ var CatalogRepository = class {
       const oldestKey = this.itineraries.keys().next().value;
       if (oldestKey) {
         this.itineraries.delete(oldestKey);
+        this.itineraryAuth.delete(oldestKey);
       }
     }
     this.itineraries.set(id, newItinerary);
-    return { itinerary: newItinerary };
+    this.itineraryAuth.set(id, {
+      ownerUserId: params.ownerUserId || null,
+      editTokenHash: hashItineraryToken(editToken)
+    });
+    return { itinerary: newItinerary, editToken };
+  }
+  authorizeItineraryMutation(itineraryId, actor) {
+    if (!this.itineraries.has(itineraryId)) {
+      return { allowed: false, status: 404, error: "Itinerario no encontrado" };
+    }
+    if (actor.userRole === "ADMIN") {
+      return { allowed: true };
+    }
+    const auth = this.itineraryAuth.get(itineraryId);
+    if (!auth) {
+      return { allowed: false, status: 403, error: "No tienes permiso para modificar este itinerario" };
+    }
+    if (auth.ownerUserId && actor.userId && actor.userId === auth.ownerUserId) {
+      return { allowed: true };
+    }
+    if (actor.editToken && typeof actor.editToken === "string" && actor.editToken.trim().length > 0) {
+      const providedHash = hashItineraryToken(actor.editToken.trim());
+      if (providedHash.length === auth.editTokenHash.length && crypto2.timingSafeEqual(providedHash, auth.editTokenHash)) {
+        return { allowed: true };
+      }
+    }
+    return { allowed: false, status: 403, error: "No tienes permiso para modificar este itinerario" };
   }
   getItineraryById(id) {
     return this.itineraries.get(id);
@@ -53277,9 +53533,9 @@ var CreatorProfileSchema = z2.object({
   tiktokUrl: optionalUrlOrEmptySchema,
   instagramUrl: optionalUrlOrEmptySchema,
   youtubeUrl: optionalUrlOrEmptySchema,
-  tiktokFollowers: z2.number().int("Los seguidores de TikTok deben ser un n\xFAmero entero").nonnegative("Los seguidores de TikTok no pueden ser negativos").optional().nullable(),
-  instagramFollowers: z2.number().int("Los seguidores de Instagram deben ser un n\xFAmero entero").nonnegative("Los seguidores de Instagram no pueden ser negativos").optional().nullable(),
-  youtubeSubscribers: z2.number().int("Los suscriptores de YouTube deben ser un n\xFAmero entero").nonnegative("Los suscriptores de YouTube no pueden ser negativos").optional().nullable(),
+  tiktokFollowers: z2.number().int("Los seguidores de TikTok deben ser un n\xFAmero entero").nonnegative("Los seguidores de TikTok no pueden ser negativos").max(2147483647, "Los seguidores de TikTok exceden el l\xEDmite permitido").optional().nullable(),
+  instagramFollowers: z2.number().int("Los seguidores de Instagram deben ser un n\xFAmero entero").nonnegative("Los seguidores de Instagram no pueden ser negativos").max(2147483647, "Los seguidores de Instagram exceden el l\xEDmite permitido").optional().nullable(),
+  youtubeSubscribers: z2.number().int("Los suscriptores de YouTube deben ser un n\xFAmero entero").nonnegative("Los suscriptores de YouTube no pueden ser negativos").max(2147483647, "Los suscriptores de YouTube exceden el l\xEDmite permitido").optional().nullable(),
   audienceUpdatedAt: z2.string().optional().nullable(),
   isPublic: z2.boolean().default(true)
 });
@@ -53407,9 +53663,9 @@ var AdminCreateCreatorSchema = z2.object({
   tiktokUrl: optionalUrlOrEmptySchema,
   instagramUrl: optionalUrlOrEmptySchema,
   youtubeUrl: optionalUrlOrEmptySchema,
-  tiktokFollowers: z2.number().int("Los seguidores de TikTok deben ser un n\xFAmero entero").nonnegative("Los seguidores de TikTok no pueden ser negativos").optional().nullable(),
-  instagramFollowers: z2.number().int("Los seguidores de Instagram deben ser un n\xFAmero entero").nonnegative("Los seguidores de Instagram no pueden ser negativos").optional().nullable(),
-  youtubeSubscribers: z2.number().int("Los suscriptores de YouTube deben ser un n\xFAmero entero").nonnegative("Los suscriptores de YouTube no pueden ser negativos").optional().nullable(),
+  tiktokFollowers: z2.number().int("Los seguidores de TikTok deben ser un n\xFAmero entero").nonnegative("Los seguidores de TikTok no pueden ser negativos").max(2147483647, "Los seguidores de TikTok exceden el l\xEDmite permitido").optional().nullable(),
+  instagramFollowers: z2.number().int("Los seguidores de Instagram deben ser un n\xFAmero entero").nonnegative("Los seguidores de Instagram no pueden ser negativos").max(2147483647, "Los seguidores de Instagram exceden el l\xEDmite permitido").optional().nullable(),
+  youtubeSubscribers: z2.number().int("Los suscriptores de YouTube deben ser un n\xFAmero entero").nonnegative("Los suscriptores de YouTube no pueden ser negativos").max(2147483647, "Los suscriptores de YouTube exceden el l\xEDmite permitido").optional().nullable(),
   audienceUpdatedAt: z2.string().optional().nullable(),
   isPublic: z2.boolean().default(true),
   isVerified: z2.boolean().default(false)
@@ -53421,7 +53677,7 @@ init_repositories();
 
 // src/server/authService.ts
 init_repositories();
-import crypto3 from "crypto";
+import crypto4 from "crypto";
 import { promisify } from "util";
 var DEV_DEFAULT_SECRET = "libertadgo_sec_sig_7b29e01f5c6a84d3e218";
 var TOKEN_EXPIRY_DAYS = 7;
@@ -53459,10 +53715,10 @@ function validateSecurityConfig() {
     }
   }
 }
-var scryptAsync = promisify(crypto3.scrypt);
+var scryptAsync = promisify(crypto4.scrypt);
 var DUMMY_SALT = "00000000000000000000000000000000";
 async function hashPasswordAsync(password) {
-  const salt = crypto3.randomBytes(16).toString("hex");
+  const salt = crypto4.randomBytes(16).toString("hex");
   const derivedKey = (await scryptAsync(password, salt, 64)).toString("hex");
   return `${salt}:${derivedKey}`;
 }
@@ -53472,7 +53728,7 @@ async function verifyPasswordAsync(password, storedHash) {
     if (!salt || !key) return false;
     const keyBuffer = Buffer.from(key, "hex");
     const derivedBuffer = await scryptAsync(password, salt, 64);
-    return keyBuffer.length === derivedBuffer.length && crypto3.timingSafeEqual(keyBuffer, derivedBuffer);
+    return keyBuffer.length === derivedBuffer.length && crypto4.timingSafeEqual(keyBuffer, derivedBuffer);
   } catch {
     return false;
   }
@@ -53492,7 +53748,7 @@ function createToken(user) {
     exp: Math.floor(Date.now() / 1e3) + TOKEN_EXPIRY_DAYS * 86400
   };
   const payloadB64 = Buffer.from(JSON.stringify(payload)).toString("base64url");
-  const signature = crypto3.createHmac("sha256", getSessionSecret()).update(payloadB64).digest("base64url");
+  const signature = crypto4.createHmac("sha256", getSessionSecret()).update(payloadB64).digest("base64url");
   return `${payloadB64}.${signature}`;
 }
 function verifyToken(token) {
@@ -53500,8 +53756,8 @@ function verifyToken(token) {
     const parts = token.split(".");
     if (parts.length !== 2) return null;
     const [payloadB64, signature] = parts;
-    const expectedSig = crypto3.createHmac("sha256", getSessionSecret()).update(payloadB64).digest("base64url");
-    if (!crypto3.timingSafeEqual(Buffer.from(signature), Buffer.from(expectedSig))) {
+    const expectedSig = crypto4.createHmac("sha256", getSessionSecret()).update(payloadB64).digest("base64url");
+    if (!crypto4.timingSafeEqual(Buffer.from(signature), Buffer.from(expectedSig))) {
       return null;
     }
     const payload = JSON.parse(
@@ -53520,7 +53776,7 @@ var NON_REVOKED_CACHE_TTL_MS = 60 * 1e3;
 var NON_REVOKED_CACHE_MAX_SIZE = 5e3;
 var nonRevokedTokenCache = /* @__PURE__ */ new Map();
 function hashToken(token) {
-  return crypto3.createHash("sha256").update(token.trim()).digest("hex");
+  return crypto4.createHash("sha256").update(token.trim()).digest("hex");
 }
 async function revokeToken(token, userId) {
   const tokenHash = hashToken(token);
@@ -53804,6 +54060,12 @@ var itineraryRateLimiter = createRateLimiter({
   maxRequests: 20,
   message: "L\xEDmite de creaci\xF3n de itinerarios alcanzado. Espera unos minutos.",
   keyGenerator: (req) => req.user?.userId || req.ip || "anon_itinerary"
+});
+var itineraryMutationRateLimiter = createRateLimiter({
+  windowMs: 10 * 60 * 1e3,
+  maxRequests: 60,
+  message: "L\xEDmite de modificaciones de itinerario alcanzado. Espera unos minutos.",
+  keyGenerator: (req) => req.user?.userId || req.ip || "anon_itinerary_mut"
 });
 var oembedRateLimiter = createRateLimiter({
   windowMs: 60 * 1e3,
@@ -54466,6 +54728,34 @@ function resolveInstagramPreview(shortcode, canonicalUrl) {
   };
 }
 
+// src/server/videoSanitizer.ts
+var INTERNAL_VIDEO_FIELDS = [
+  "userId",
+  "moderationNotes",
+  "moderatedBy",
+  "moderatedAt",
+  "internalNotes",
+  "adminNotes"
+];
+function sanitizePublicVideo(video, req, options) {
+  if (!video || typeof video !== "object") {
+    return video;
+  }
+  const isAdmin = req?.user?.role === "ADMIN";
+  const isOwner = Boolean(req?.user?.userId && video.userId && req.user.userId === video.userId);
+  if (isAdmin || options?.allowOwnerPrivateFields && isOwner) {
+    return video;
+  }
+  const sanitized = { ...video };
+  for (const field of INTERNAL_VIDEO_FIELDS) {
+    delete sanitized[field];
+  }
+  return sanitized;
+}
+function sanitizePublicVideos(videos, req, options) {
+  return videos.map((video) => sanitizePublicVideo(video, req, options));
+}
+
 // src/server/creatorsRoutes.ts
 var creatorsRouter = Router2();
 creatorsRouter.get("/oembed", oembedRateLimiter, async (req, res) => {
@@ -54490,16 +54780,6 @@ creatorsRouter.get("/oembed", oembedRateLimiter, async (req, res) => {
     });
   }
 });
-function sanitizePublicVideo(video, req) {
-  if (!video) return video;
-  const isAdmin = req.user?.role === "ADMIN";
-  const isAuthor = req.user?.userId === video.userId;
-  if (isAdmin || isAuthor) {
-    return video;
-  }
-  const { moderationNotes, moderatedBy, moderatedAt, ...safe } = video;
-  return safe;
-}
 creatorsRouter.get("/videos", async (req, res) => {
   const { localityId, category, contentType, platform, q, placeId, page, limit } = req.query;
   const repo = getCreatorsRepository();
@@ -54516,7 +54796,7 @@ creatorsRouter.get("/videos", async (req, res) => {
       page: safePage,
       limit: safeLimit
     });
-    const sanitizedVideos = result.videos.map((v) => sanitizePublicVideo(v, req));
+    const sanitizedVideos = sanitizePublicVideos(result.videos, req);
     res.json({
       success: true,
       data: sanitizedVideos,
@@ -54538,7 +54818,7 @@ var handleGetSavedVideos = async (req, res) => {
   const repo = getCreatorsRepository();
   try {
     const videos = await repo.listSavedVideosByUser(req.user.userId);
-    const sanitized = videos.map((v) => sanitizePublicVideo(v, req));
+    const sanitized = sanitizePublicVideos(videos, req);
     res.json({
       success: true,
       data: sanitized,
@@ -54570,7 +54850,7 @@ creatorsRouter.get("/videos/:id", async (req, res) => {
     if (req.user) {
       isSaved = await repo.isSavedByUser(req.user.userId, video.id);
     }
-    const sanitizedVideo = sanitizePublicVideo(video, req);
+    const sanitizedVideo = sanitizePublicVideo(video, req, { allowOwnerPrivateFields: true });
     res.json({
       success: true,
       data: {
@@ -54708,7 +54988,10 @@ creatorsRouter.get("/profiles/:handle", async (req, res) => {
       return;
     }
     const videos = await repo.listSubmissionsByCreatorProfileId(profile.id);
-    const approvedVideos = videos.filter((v) => v.status === "APPROVED");
+    const approvedVideos = sanitizePublicVideos(
+      videos.filter((v) => v.status === "APPROVED"),
+      req
+    );
     res.json({
       success: true,
       data: {
@@ -54791,7 +55074,7 @@ creatorsRouter.get("/places/:placeId/videos", async (req, res) => {
       return;
     }
     const videos = await repo.getVideosForPlace(req.params.placeId);
-    const sanitizedVideos = videos.map((v) => sanitizePublicVideo(v, req));
+    const sanitizedVideos = sanitizePublicVideos(videos, req);
     res.json({
       success: true,
       data: sanitizedVideos,
@@ -54805,7 +55088,7 @@ creatorsRouter.get("/places/:placeId/videos", async (req, res) => {
 });
 
 // src/server/adminRoutes.ts
-import express, { Router as Router4 } from "express";
+import express2, { Router as Router4 } from "express";
 init_repositories();
 init_interfaces();
 init_placeRepository();
@@ -54814,7 +55097,7 @@ init_initialPlaces();
 // src/server/services/storageService.ts
 import fs from "fs";
 import path from "path";
-import crypto4 from "crypto";
+import crypto5 from "crypto";
 import { fileURLToPath } from "url";
 import {
   S3Client,
@@ -54953,6 +55236,9 @@ function extractScopedKey(targetUrlOrKey, allowedPrefix) {
   }
   return null;
 }
+function resolveAvatarDeletionTarget(urlOrKey) {
+  return extractScopedKey(urlOrKey, "avatars");
+}
 function resolvePlaceImageDeletionTarget(urlOrKey) {
   return extractScopedKey(urlOrKey, "places");
 }
@@ -54976,7 +55262,7 @@ async function uploadScopedImage(fileBuffer, options) {
     "image/webp": ".webp"
   };
   const extension = extMap[mimeType] || ".jpg";
-  const randomSuffix = crypto4.randomBytes(6).toString("hex");
+  const randomSuffix = crypto5.randomBytes(6).toString("hex");
   const safeFilename = `${options.filenamePrefix}_${Date.now()}_${randomSuffix}${extension}`;
   const key = `${options.prefix}/${safeFilename}`;
   const r2Status = getR2ConfigStatus();
@@ -55101,6 +55387,46 @@ async function deleteAvatar(avatarUrl) {
 }
 async function deletePlaceImage(placeImageUrlOrKey) {
   return deleteScopedImage(placeImageUrlOrKey, "places");
+}
+
+// src/server/uploadBodyParser.ts
+import express from "express";
+var GLOBAL_JSON_LIMIT = "200kb";
+var UPLOAD_JSON_LIMIT = "8mb";
+var UPLOAD_RAW_LIMIT = "6mb";
+var UPLOAD_POST_PATHS = /* @__PURE__ */ new Set([
+  "/api/admin/uploads/avatar",
+  "/api/admin/uploads/place-image"
+]);
+var defaultJsonParser = express.json({ limit: GLOBAL_JSON_LIMIT });
+function isScopedUploadPost(req) {
+  if (req.method !== "POST") return false;
+  const normalizedPath = (req.path || "").replace(/\/+$/, "");
+  return UPLOAD_POST_PATHS.has(normalizedPath);
+}
+function scopedJsonBodyParser(req, res, next) {
+  if (isScopedUploadPost(req)) {
+    next();
+    return;
+  }
+  defaultJsonParser(req, res, next);
+}
+function apiBodyErrorHandler(err, req, res, next) {
+  if (!err || !req.path.startsWith("/api")) {
+    next(err);
+    return;
+  }
+  if (err.type === "entity.too.large" || err.status === 413 || err.statusCode === 413) {
+    const message = isScopedUploadPost(req) ? "La imagen enviada excede el tama\xF1o m\xE1ximo permitido." : `El cuerpo JSON excede el l\xEDmite m\xE1ximo permitido (${GLOBAL_JSON_LIMIT}).`;
+    res.status(413).json({ success: false, error: message });
+    return;
+  }
+  const status = err.status ?? err.statusCode;
+  if (err.type === "entity.parse.failed" || err instanceof SyntaxError && status === 400) {
+    res.status(400).json({ success: false, error: "El cuerpo JSON enviado no es v\xE1lido." });
+    return;
+  }
+  next(err);
 }
 
 // src/server/placesSchemas.ts
@@ -56491,6 +56817,15 @@ function buildCreatorChangeSummary(existing, updated, changedKeys) {
   if ((existing.avatarUrl || null) !== (updated.avatarUrl || null)) {
     notes.push(updated.avatarUrl ? "fotograf\xEDa actualizada" : "fotograf\xEDa retirada");
   }
+  if ((existing.tiktokFollowers ?? null) !== (updated.tiktokFollowers ?? null)) {
+    notes.push(`TikTok: ${updated.tiktokFollowers ?? "sin dato"}`);
+  }
+  if ((existing.instagramFollowers ?? null) !== (updated.instagramFollowers ?? null)) {
+    notes.push(`Instagram: ${updated.instagramFollowers ?? "sin dato"}`);
+  }
+  if ((existing.youtubeSubscribers ?? null) !== (updated.youtubeSubscribers ?? null)) {
+    notes.push(`YouTube: ${updated.youtubeSubscribers ?? "sin dato"}`);
+  }
   const suffix = notes.length > 0 ? ` \u2014 ${notes.join("; ")}` : "";
   return {
     action: "UPDATE",
@@ -56585,7 +56920,7 @@ adminRouter.post("/creators", async (req, res) => {
         return;
       }
     }
-    const hasAudienceData = parseResult.data.tiktokFollowers !== void 0 || parseResult.data.instagramFollowers !== void 0 || parseResult.data.youtubeSubscribers !== void 0;
+    const hasAudienceData = parseResult.data.tiktokFollowers != null || parseResult.data.instagramFollowers != null || parseResult.data.youtubeSubscribers != null;
     const profile = await repo.createCreatorProfile({
       userId: normalizedUserId,
       handle: parseResult.data.handle,
@@ -56693,6 +57028,13 @@ adminRouter.put("/creators/:id", async (req, res) => {
     if (Object.prototype.hasOwnProperty.call(parseResult.data, "avatarUrl")) {
       updatePayload.avatarUrl = parseResult.data.avatarUrl || null;
     }
+    const audienceChanged = Object.prototype.hasOwnProperty.call(parseResult.data, "tiktokFollowers") && (existing.tiktokFollowers ?? null) !== (parseResult.data.tiktokFollowers ?? null) || Object.prototype.hasOwnProperty.call(parseResult.data, "instagramFollowers") && (existing.instagramFollowers ?? null) !== (parseResult.data.instagramFollowers ?? null) || Object.prototype.hasOwnProperty.call(parseResult.data, "youtubeSubscribers") && (existing.youtubeSubscribers ?? null) !== (parseResult.data.youtubeSubscribers ?? null);
+    if (audienceChanged && !Object.prototype.hasOwnProperty.call(parseResult.data, "audienceUpdatedAt")) {
+      const nextTiktok = Object.prototype.hasOwnProperty.call(parseResult.data, "tiktokFollowers") ? parseResult.data.tiktokFollowers ?? null : existing.tiktokFollowers ?? null;
+      const nextInstagram = Object.prototype.hasOwnProperty.call(parseResult.data, "instagramFollowers") ? parseResult.data.instagramFollowers ?? null : existing.instagramFollowers ?? null;
+      const nextYoutube = Object.prototype.hasOwnProperty.call(parseResult.data, "youtubeSubscribers") ? parseResult.data.youtubeSubscribers ?? null : existing.youtubeSubscribers ?? null;
+      updatePayload.audienceUpdatedAt = nextTiktok !== null || nextInstagram !== null || nextYoutube !== null ? (/* @__PURE__ */ new Date()).toISOString() : null;
+    }
     const updatedProfile = await repo.updateCreatorProfile(req.params.id, updatePayload);
     if (!updatedProfile) {
       res.status(404).json({ success: false, error: "No se pudo actualizar el perfil de creador" });
@@ -56725,7 +57067,7 @@ adminRouter.put("/creators/:id", async (req, res) => {
       }
     }
     const changedKeys = Object.keys(updatePayload).filter(
-      (k) => updatePayload[k] !== void 0 && existing[k] !== updatePayload[k]
+      (k) => updatePayload[k] !== void 0 && (existing[k] ?? null) !== (updatePayload[k] ?? null)
     );
     const { action, summary } = buildCreatorChangeSummary(
       existing,
@@ -56952,57 +57294,133 @@ adminRouter.get("/storage/status", async (_req, res) => {
     res.status(500).json({ success: false, error: "Error al consultar estado de almacenamiento" });
   }
 });
-adminRouter.post("/uploads/avatar", express.raw({ type: ["image/jpeg", "image/png", "image/webp", "application/octet-stream"], limit: "6mb" }), express.json({ limit: "8mb" }), async (req, res) => {
-  try {
-    let fileBuffer = null;
-    let filename = "avatar.jpg";
-    let mimeType = "image/jpeg";
-    if (Buffer.isBuffer(req.body) && req.body.length > 0) {
-      fileBuffer = req.body;
-      const rawFilename = req.headers["x-filename"];
-      if (rawFilename) {
-        try {
-          filename = decodeURIComponent(rawFilename);
-        } catch {
-          filename = rawFilename;
-        }
-      }
-      mimeType = req.headers["content-type"] || "image/jpeg";
-    } else if (req.body && typeof req.body.imageBase64 === "string") {
-      const cleanBase64 = req.body.imageBase64.replace(/^data:image\/[a-zA-Z]+;base64,/, "");
-      fileBuffer = Buffer.from(cleanBase64, "base64");
-      filename = req.body.filename || "avatar.jpg";
-      mimeType = req.body.mimeType || "image/jpeg";
-    }
-    if (!fileBuffer || fileBuffer.length === 0) {
-      res.status(400).json({ success: false, error: "No se recibi\xF3 ning\xFAn archivo de imagen para cargar" });
-      return;
-    }
-    const result = await uploadCreatorAvatar(fileBuffer, filename, mimeType);
-    res.status(201).json({ success: true, data: result, message: "Fotograf\xEDa de perfil de creador cargada exitosamente" });
-  } catch (err) {
-    console.error("[Admin Error] Error uploading creator avatar:", err);
-    res.status(400).json({ success: false, error: err instanceof Error ? err.message : "Error al procesar la imagen" });
+var MAX_BASE64_PAYLOAD_LENGTH = Math.ceil(MAX_IMAGE_SIZE_BYTES * 4 / 3) + 128;
+var inFlightAvatarDeletions = /* @__PURE__ */ new Set();
+function decodeBase64ImageSafely(rawBase64) {
+  const cleanBase64 = rawBase64.replace(/^data:image\/[a-zA-Z0-9+.-]+;base64,/, "").replace(/\s+/g, "");
+  if (!cleanBase64) {
+    return { error: "No se recibi\xF3 ning\xFAn archivo de imagen para cargar", status: 400 };
   }
-});
+  if (cleanBase64.length > MAX_BASE64_PAYLOAD_LENGTH) {
+    return {
+      error: "La imagen codificada excede el tama\xF1o m\xE1ximo permitido de 5 MB",
+      status: 413
+    };
+  }
+  if (!/^[A-Za-z0-9+/]+={0,2}$/.test(cleanBase64)) {
+    return { error: "La cadena base64 de la imagen no es v\xE1lida", status: 400 };
+  }
+  const buffer = Buffer.from(cleanBase64, "base64");
+  if (buffer.length === 0) {
+    return { error: "No se recibi\xF3 ning\xFAn archivo de imagen para cargar", status: 400 };
+  }
+  if (buffer.length > MAX_IMAGE_SIZE_BYTES) {
+    return {
+      error: `El tama\xF1o del archivo (${(buffer.length / (1024 * 1024)).toFixed(2)} MB) excede el l\xEDmite m\xE1ximo permitido de 5 MB`,
+      status: 413
+    };
+  }
+  return { buffer };
+}
+adminRouter.post(
+  "/uploads/avatar",
+  express2.raw({ type: ["image/jpeg", "image/png", "image/webp", "application/octet-stream"], limit: UPLOAD_RAW_LIMIT }),
+  express2.json({ limit: UPLOAD_JSON_LIMIT }),
+  async (req, res) => {
+    try {
+      let fileBuffer = null;
+      let filename = "avatar.jpg";
+      let mimeType = "image/jpeg";
+      if (Buffer.isBuffer(req.body) && req.body.length > 0) {
+        fileBuffer = req.body;
+        const rawFilename = req.headers["x-filename"];
+        if (rawFilename) {
+          try {
+            filename = decodeURIComponent(rawFilename);
+          } catch {
+            filename = rawFilename;
+          }
+        }
+        mimeType = req.headers["content-type"] || "image/jpeg";
+      } else if (req.body && typeof req.body.imageBase64 === "string") {
+        const decoded = decodeBase64ImageSafely(req.body.imageBase64);
+        if (decoded.error || !decoded.buffer) {
+          res.status(decoded.status || 400).json({ success: false, error: decoded.error });
+          return;
+        }
+        fileBuffer = decoded.buffer;
+        filename = typeof req.body.filename === "string" ? req.body.filename : "avatar.jpg";
+        mimeType = typeof req.body.mimeType === "string" ? req.body.mimeType : "image/jpeg";
+      }
+      if (!fileBuffer || fileBuffer.length === 0) {
+        res.status(400).json({ success: false, error: "No se recibi\xF3 ning\xFAn archivo de imagen para cargar" });
+        return;
+      }
+      if (fileBuffer.length > MAX_AVATAR_SIZE_BYTES) {
+        res.status(413).json({
+          success: false,
+          error: `El tama\xF1o del archivo (${(fileBuffer.length / (1024 * 1024)).toFixed(2)} MB) excede el l\xEDmite m\xE1ximo permitido de 5 MB`
+        });
+        return;
+      }
+      const result = await uploadCreatorAvatar(fileBuffer, filename, mimeType);
+      res.status(201).json({ success: true, data: result, message: "Fotograf\xEDa de perfil de creador cargada exitosamente" });
+    } catch (err) {
+      console.error("[Admin Error] Error uploading creator avatar:", err instanceof Error ? err.message : err);
+      res.status(400).json({ success: false, error: err instanceof Error ? err.message : "Error al procesar la imagen" });
+    }
+  }
+);
 adminRouter.delete("/uploads/avatar", async (req, res) => {
-  const { url } = req.body;
-  if (!url || typeof url !== "string") {
-    res.status(400).json({ success: false, error: "URL requerida para eliminar la imagen" });
+  const rawUrl = typeof req.body?.url === "string" ? req.body.url.trim() : "";
+  const rawKey = typeof req.body?.key === "string" ? req.body.key.trim() : "";
+  const targetRef = rawKey || rawUrl;
+  if (!targetRef) {
+    res.status(400).json({ success: false, error: "URL o clave de almacenamiento requerida para eliminar la imagen" });
     return;
   }
+  const resolved = resolveAvatarDeletionTarget(targetRef);
+  if (!resolved) {
+    res.status(400).json({
+      success: false,
+      error: "Solo se permite eliminar avatares pertenecientes al prefijo avatars/ del almacenamiento autorizado."
+    });
+    return;
+  }
+  if (inFlightAvatarDeletions.has(resolved.key)) {
+    res.status(409).json({
+      success: false,
+      error: "Ya existe una operaci\xF3n de eliminaci\xF3n en curso para este avatar."
+    });
+    return;
+  }
+  inFlightAvatarDeletions.add(resolved.key);
   try {
-    const deleted = await deleteAvatar(url);
-    res.json({ success: true, deleted });
+    const creatorsRepo = getCreatorsRepository();
+    const checkCandidates = Array.from(new Set([resolved.key, rawUrl].filter(Boolean)));
+    for (const candidate of checkCandidates) {
+      const inUse = await creatorsRepo.isAvatarUrlInUse(candidate);
+      if (inUse) {
+        res.status(409).json({
+          success: false,
+          error: "El avatar sigue asignado a uno o m\xE1s perfiles de creadores y no puede eliminarse."
+        });
+        return;
+      }
+    }
+    const deleted = await deleteAvatar(targetRef);
+    res.json({ success: true, deleted, key: resolved.key });
   } catch (err) {
-    console.error("[Admin Error] Error deleting avatar:", err);
+    console.error("[Admin Error] Error deleting avatar:", err instanceof Error ? err.message : err);
     res.status(500).json({ success: false, error: "Error al eliminar imagen" });
+  } finally {
+    inFlightAvatarDeletions.delete(resolved.key);
   }
 });
 adminRouter.post(
   "/uploads/place-image",
-  express.raw({ type: ["image/jpeg", "image/png", "image/webp", "application/octet-stream"], limit: "6mb" }),
-  express.json({ limit: "8mb" }),
+  express2.raw({ type: ["image/jpeg", "image/png", "image/webp", "application/octet-stream"], limit: UPLOAD_RAW_LIMIT }),
+  express2.json({ limit: UPLOAD_JSON_LIMIT }),
   async (req, res) => {
     try {
       let fileBuffer = null;
@@ -57020,8 +57438,12 @@ adminRouter.post(
         }
         mimeType = req.headers["content-type"] || "image/jpeg";
       } else if (req.body && typeof req.body.imageBase64 === "string") {
-        const cleanBase64 = req.body.imageBase64.replace(/^data:image\/[a-zA-Z0-9+.-]+;base64,/, "");
-        fileBuffer = Buffer.from(cleanBase64, "base64");
+        const decoded = decodeBase64ImageSafely(req.body.imageBase64);
+        if (decoded.error || !decoded.buffer) {
+          res.status(decoded.status || 400).json({ success: false, error: decoded.error });
+          return;
+        }
+        fileBuffer = decoded.buffer;
         filename = typeof req.body.filename === "string" ? req.body.filename : "place.jpg";
         mimeType = typeof req.body.mimeType === "string" ? req.body.mimeType : "image/jpeg";
       }
@@ -57030,7 +57452,7 @@ adminRouter.post(
         return;
       }
       if (fileBuffer.length > MAX_IMAGE_SIZE_BYTES) {
-        res.status(400).json({
+        res.status(413).json({
           success: false,
           error: `El tama\xF1o del archivo (${(fileBuffer.length / (1024 * 1024)).toFixed(2)} MB) excede el l\xEDmite m\xE1ximo permitido de 5 MB`
         });
@@ -57223,17 +57645,19 @@ apiRouter.get("/places/search", async (req, res) => {
 apiRouter.get("/places/:id/videos", async (req, res) => {
   try {
     const place = await catalogRepository.getPlaceById(req.params.id);
-    if (!place) {
+    const placeStatus = place?.status;
+    if (!place || placeStatus && placeStatus !== "PUBLISHED") {
       res.status(404).json({ success: false, error: "Lugar no encontrado en el cat\xE1logo de La Libertad" });
       return;
     }
     const { getCreatorsRepository: getCreatorsRepository2 } = await Promise.resolve().then(() => (init_repositories(), repositories_exports));
     const repo = getCreatorsRepository2();
     const videos = await repo.getVideosForPlace(req.params.id);
+    const sanitizedVideos = sanitizePublicVideos(videos, req);
     res.json({
       success: true,
-      data: videos,
-      total: videos.length,
+      data: sanitizedVideos,
+      total: sanitizedVideos.length,
       placeId: req.params.id
     });
   } catch (err) {
@@ -57334,6 +57758,13 @@ apiRouter.get("/route", async (req, res) => {
     });
   }
 });
+function extractItineraryEditToken(req) {
+  const headerVal = req.headers["x-itinerary-token"];
+  if (typeof headerVal === "string" && headerVal.trim().length > 0) {
+    return headerVal.trim();
+  }
+  return null;
+}
 apiRouter.post("/itineraries", itineraryRateLimiter, (req, res) => {
   const parseResult = CreateTripSchema.safeParse(req.body);
   if (!parseResult.success) {
@@ -57346,13 +57777,19 @@ apiRouter.post("/itineraries", itineraryRateLimiter, (req, res) => {
     destinationId,
     startDate,
     endDate,
-    title
+    title,
+    ownerUserId: req.user?.userId || null
   });
-  if (result.error || !result.itinerary) {
+  if (result.error || !result.itinerary || !result.editToken) {
     res.status(400).json({ success: false, error: result.error || "Error al crear itinerario" });
     return;
   }
-  res.status(201).json({ success: true, data: result.itinerary });
+  res.setHeader("X-Itinerary-Token", result.editToken);
+  res.status(201).json({
+    success: true,
+    data: result.itinerary,
+    editToken: result.editToken
+  });
 });
 apiRouter.get("/itineraries/:id", (req, res) => {
   const itinerary = catalogRepository.getItineraryById(req.params.id);
@@ -57362,7 +57799,27 @@ apiRouter.get("/itineraries/:id", (req, res) => {
   }
   res.json({ success: true, data: itinerary });
 });
-apiRouter.post("/itineraries/:id/activities", async (req, res) => {
+apiRouter.post("/itineraries/:id/activities", itineraryMutationRateLimiter, async (req, res) => {
+  const editToken = extractItineraryEditToken(req);
+  if (!req.user && !editToken) {
+    res.status(401).json({
+      success: false,
+      error: "Se requiere autenticaci\xF3n o token de propietario (X-Itinerary-Token) para modificar este itinerario."
+    });
+    return;
+  }
+  const authCheck = catalogRepository.authorizeItineraryMutation(req.params.id, {
+    userId: req.user?.userId,
+    userRole: req.user?.role,
+    editToken
+  });
+  if (!authCheck.allowed) {
+    res.status(authCheck.status || 403).json({
+      success: false,
+      error: authCheck.error || "No autorizado para modificar este itinerario"
+    });
+    return;
+  }
   const parseResult = AddActivitySchema.safeParse(req.body);
   if (!parseResult.success) {
     const errorMsg = parseResult.error.issues.map((e) => e.message).join(", ");
@@ -57382,7 +57839,27 @@ apiRouter.post("/itineraries/:id/activities", async (req, res) => {
   }
   res.status(201).json({ success: true, data: result.activity });
 });
-apiRouter.delete("/itineraries/:id/activities/:activityId", (req, res) => {
+apiRouter.delete("/itineraries/:id/activities/:activityId", itineraryMutationRateLimiter, (req, res) => {
+  const editToken = extractItineraryEditToken(req);
+  if (!req.user && !editToken) {
+    res.status(401).json({
+      success: false,
+      error: "Se requiere autenticaci\xF3n o token de propietario (X-Itinerary-Token) para modificar este itinerario."
+    });
+    return;
+  }
+  const authCheck = catalogRepository.authorizeItineraryMutation(req.params.id, {
+    userId: req.user?.userId,
+    userRole: req.user?.role,
+    editToken
+  });
+  if (!authCheck.allowed) {
+    res.status(authCheck.status || 403).json({
+      success: false,
+      error: authCheck.error || "No autorizado para modificar este itinerario"
+    });
+    return;
+  }
   const success = catalogRepository.removeActivity(req.params.id, req.params.activityId);
   if (!success) {
     res.status(404).json({ success: false, error: "Actividad o itinerario no encontrado" });
@@ -57632,7 +58109,7 @@ function registerGracefulShutdown(server) {
   });
 }
 async function startServer() {
-  const app = express2();
+  const app = express3();
   app.disable("x-powered-by");
   app.set("trust proxy", 1);
   const framePolicy = getFrameAncestorsPolicy();
@@ -57715,7 +58192,8 @@ async function startServer() {
       console.log(`[LibertadGO Dev Startup Note] ${errorMsg}`);
     }
   }
-  app.use(express2.json({ limit: "200kb" }));
+  app.use(scopedJsonBodyParser);
+  app.use(apiBodyErrorHandler);
   app.use(csrfProtectionMiddleware);
   const handleHealthCheck = async (_req, res) => {
     res.setHeader("Content-Type", "application/json");
@@ -57739,9 +58217,10 @@ async function startServer() {
     });
   }
   app.use("/api", apiRouter);
-  app.use(express2.static(path2.resolve(__dirname2, "public")));
+  app.use(apiBodyErrorHandler);
+  app.use(express3.static(path2.resolve(__dirname2, "public")));
   if (isProduction2) {
-    app.use(express2.static(distPath, {
+    app.use(express3.static(distPath, {
       setHeaders: (res, filePath) => {
         if (path2.basename(filePath) === "index.html") {
           res.setHeader("Cache-Control", "no-cache");

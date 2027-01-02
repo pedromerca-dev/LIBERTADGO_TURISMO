@@ -238,6 +238,10 @@ function extractScopedKey(targetUrlOrKey: string, allowedPrefix: StorageMediaPre
   return null;
 }
 
+export function resolveAvatarDeletionTarget(urlOrKey: string): { kind: 'local' | 'r2'; key: string; filename: string } | null {
+  return extractScopedKey(urlOrKey, 'avatars');
+}
+
 export function resolvePlaceImageDeletionTarget(urlOrKey: string): { kind: 'local' | 'r2'; key: string; filename: string } | null {
   return extractScopedKey(urlOrKey, 'places');
 }

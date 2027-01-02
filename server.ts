@@ -8,6 +8,7 @@ import path from 'path';
 import { fileURLToPath } from 'url';
 import type { Server } from 'http';
 import { apiRouter } from './src/server/routes.ts';
+import { scopedJsonBodyParser, apiBodyErrorHandler } from './src/server/uploadBodyParser.ts';
 import { bootstrapAdminFromEnv, validateSecurityConfig, csrfProtectionMiddleware } from './src/server/authService.ts';
 import {
   validateDatabaseConfig,
@@ -233,7 +234,8 @@ async function startServer() {
     }
   }
 
-  app.use(express.json({ limit: '200kb' }));
+  app.use(scopedJsonBodyParser);
+  app.use(apiBodyErrorHandler);
   app.use(csrfProtectionMiddleware);
 
   // High-priority Health Endpoints for Cloud Run & Uptime Monitoring
@@ -264,6 +266,7 @@ async function startServer() {
 
   // API Router (destinations, places, and catalog routes remain accessible)
   app.use('/api', apiRouter);
+  app.use(apiBodyErrorHandler);
 
   // Archivos públicos
   app.use(express.static(path.resolve(__dirname, 'public')));

@@ -1234,8 +1234,152 @@ export class PostgresPlaceRepository implements IPlaceRepository {
   }
 
   /**
+   * Checks whether an actor identifier follows the application's user ID conventions (`usr_*` or `user_*`).
+   */
+  private isRecognizedUserId(userId?: string | null): boolean {
+    if (!userId || userId === 'system') return false;
+    return userId.startsWith('usr_') || userId.startsWith('user_');
+  }
+
+  /**
+   * Loads a complete place aggregate using an active transaction client so all reads
+   * stay within the same PostgreSQL snapshot/transaction.
+   */
+  private async getPlaceByIdWithClient(
+    client: PoolClient,
+    id: string,
+    forUpdate = false
+  ): Promise<AdminPlaceRecord | null> {
+    const lockClause = forUpdate ? ' FOR UPDATE' : '';
+    const res = await client.query(`SELECT * FROM places WHERE id = $1${lockClause}`, [id]);
+    if (res.rows.length === 0) return null;
+    const row = res.rows[0];
+
+    const imgRes = await client.query(
+      'SELECT * FROM place_images WHERE place_id = $1 ORDER BY order_index ASC',
+      [id]
+    );
+    const images: PlaceImage[] = imgRes.rows.map((img) => ({
+      id: img.id,
+      url: img.url,
+      caption: img.caption || undefined,
+      author: img.author || undefined,
+      license: img.license || undefined,
+      isCover: Boolean(img.is_cover),
+    }));
+
+    const srcRes = await client.query('SELECT * FROM place_sources WHERE place_id = $1', [id]);
+    const sources: PlaceSource[] = srcRes.rows.map((s) => ({
+      placeId: s.place_id,
+      sourceId: s.source_id,
+      externalId: s.external_id,
+      rawDataRef: s.raw_data_ref || undefined,
+      lastSyncedAt: s.last_synced_at ? new Date(s.last_synced_at).toISOString() : new Date().toISOString(),
+    }));
+
+    const hrsRes = await client.query('SELECT * FROM place_opening_hours WHERE place_id = $1', [id]);
+    const hours: PlaceOpeningHours[] = hrsRes.rows.map((h) => ({
+      dayOfWeek: h.day_of_week,
+      openTime: h.open_time,
+      closeTime: h.close_time,
+      isClosed: Boolean(h.is_closed),
+    }));
+
+    return this.mapRowToPlace(row, images, sources, hours);
+  }
+
+  /**
+   * Resolves the acting admin against `users` inside the active transaction,
+   * supporting both `usr_*` and legacy `user_*` identifiers without risking FK errors.
+   */
+  private async resolveMergeActorWithClient(
+    client: PoolClient,
+    adminUserId: string,
+    adminName: string
+  ): Promise<{ actorType: 'ADMIN' | 'SYSTEM'; resolvedUserId: string | null; resolvedAdminName: string }> {
+    const trimmedId = (adminUserId || '').trim();
+    const trimmedName = (adminName || '').trim();
+
+    if (!this.isRecognizedUserId(trimmedId)) {
+      return {
+        actorType: 'SYSTEM',
+        resolvedUserId: null,
+        resolvedAdminName: trimmedName || 'Sistema LibertadGO',
+      };
+    }
+
+    const userRes = await client.query('SELECT id, name FROM users WHERE id = $1 LIMIT 1', [trimmedId]);
+    const matchedUser = userRes.rows[0];
+
+    return {
+      actorType: 'ADMIN',
+      resolvedUserId: matchedUser?.id ?? null,
+      resolvedAdminName: trimmedName || matchedUser?.name || 'Administrador',
+    };
+  }
+
+  /**
+   * Reassigns video_places associations from a duplicate place to the surviving primary place
+   * inside the active transaction, resolving UNIQUE(video_id, place_id) conflicts and
+   * preserving `is_primary` whenever applicable.
+   */
+  private async reassignVideoPlacesWithClient(
+    client: PoolClient,
+    primaryId: string,
+    dupId: string
+  ): Promise<{ reassigned: number; mergedConflicts: number }> {
+    const dupLinksRes = await client.query(
+      'SELECT id, video_id, is_primary, notes FROM video_places WHERE place_id = $1 ORDER BY video_id ASC FOR UPDATE',
+      [dupId]
+    );
+
+    let reassigned = 0;
+    let mergedConflicts = 0;
+
+    for (const dupLink of dupLinksRes.rows) {
+      const existingPrimaryRes = await client.query(
+        'SELECT id, is_primary, notes FROM video_places WHERE video_id = $1 AND place_id = $2 FOR UPDATE',
+        [dupLink.video_id, primaryId]
+      );
+
+      if (existingPrimaryRes.rows.length > 0) {
+        const primaryLink = existingPrimaryRes.rows[0];
+        const shouldPromotePrimary = Boolean(dupLink.is_primary) && !Boolean(primaryLink.is_primary);
+        const shouldMergeNotes = !primaryLink.notes && Boolean(dupLink.notes);
+
+        if (shouldPromotePrimary || shouldMergeNotes) {
+          await client.query(
+            `UPDATE video_places
+             SET is_primary = $1,
+                 notes = COALESCE(notes, $2)
+             WHERE id = $3`,
+            [
+              shouldPromotePrimary ? true : Boolean(primaryLink.is_primary),
+              dupLink.notes || null,
+              primaryLink.id,
+            ]
+          );
+        }
+
+        await client.query('DELETE FROM video_places WHERE id = $1', [dupLink.id]);
+        mergedConflicts++;
+      } else {
+        await client.query(
+          'UPDATE video_places SET place_id = $1 WHERE id = $2',
+          [primaryId, dupLink.id]
+        );
+        reassigned++;
+      }
+    }
+
+    return { reassigned, mergedConflicts };
+  }
+
+  /**
    * ATOMIC TRANSACTION:
-   * BEGIN -> copy non-duplicate images and sources -> append tags -> archive duplicates -> record audit logs -> COMMIT.
+   * BEGIN -> lock involved places (FOR UPDATE) -> resolve actor -> copy non-duplicate images
+   * and sources -> reassign video_places (preserving is_primary & handling conflicts) ->
+   * archive duplicates -> record audit logs -> COMMIT.
    * On any failure -> ROLLBACK.
    */
   async mergeDuplicatesAsync(
@@ -1248,31 +1392,47 @@ export class PostgresPlaceRepository implements IPlaceRepository {
     try {
       await client.query('BEGIN');
 
-      const primary = await this.getPlaceByIdAsync(primaryId);
+      const uniqueDupIds = Array.from(
+        new Set(duplicateIds.map((id) => (id || '').trim()).filter((id) => id && id !== primaryId))
+      );
+
+      // Deterministic row locking order to prevent deadlocks on concurrent merges
+      const lockIds = Array.from(new Set([primaryId, ...uniqueDupIds])).sort();
+      await client.query(
+        'SELECT id FROM places WHERE id = ANY($1::text[]) ORDER BY id ASC FOR UPDATE',
+        [lockIds]
+      );
+
+      const primary = await this.getPlaceByIdWithClient(client, primaryId);
       if (!primary) {
         throw new Error(`Lugar principal ${primaryId} no encontrado`);
       }
 
-      const isMergeSystem = !adminUserId || adminUserId === 'system' || !adminUserId.startsWith('user_');
-      const resolvedUserId = isMergeSystem ? null : adminUserId;
-      const resolvedAdminName = adminName || (isMergeSystem ? 'Sistema LibertadGO' : 'Administrador');
+      const { actorType, resolvedUserId, resolvedAdminName } = await this.resolveMergeActorWithClient(
+        client,
+        adminUserId,
+        adminName
+      );
 
+      const knownImageUrls = new Set(primary.images.map((pi) => pi.url));
       let mergedCount = 0;
-      for (const dupId of duplicateIds) {
-        if (dupId === primaryId) continue;
-        const dup = await this.getPlaceByIdAsync(dupId);
+      let totalVideosReassigned = 0;
+      let totalVideoConflictsMerged = 0;
+
+      for (const dupId of uniqueDupIds) {
+        const dup = await this.getPlaceByIdWithClient(client, dupId);
         if (!dup) continue;
 
-        // 1. Transfer images
+        // 1. Transfer non-duplicate images
         for (const img of dup.images) {
-          if (!primary.images.some((pi) => pi.url === img.url)) {
+          if (!knownImageUrls.has(img.url)) {
             await client.query(
               `INSERT INTO place_images (
                 id, place_id, url, caption, author, license, is_cover, order_index, created_at
               ) VALUES ($1, $2, $3, $4, $5, $6, FALSE, 99, NOW())
               ON CONFLICT DO NOTHING`,
               [
-                `img_mrg_${Date.now()}_${Math.random().toString(36).substring(2, 5)}`,
+                `img_mrg_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`,
                 primaryId,
                 img.url,
                 img.caption || null,
@@ -1280,6 +1440,7 @@ export class PostgresPlaceRepository implements IPlaceRepository {
                 img.license || null,
               ]
             );
+            knownImageUrls.add(img.url);
           }
         }
 
@@ -1291,7 +1452,7 @@ export class PostgresPlaceRepository implements IPlaceRepository {
             ) VALUES ($1, $2, $3, $4, $5, NOW(), NOW())
             ON CONFLICT DO NOTHING`,
             [
-              `src_mrg_${Date.now()}_${Math.random().toString(36).substring(2, 5)}`,
+              `src_mrg_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`,
               primaryId,
               src.sourceId,
               src.externalId,
@@ -1300,13 +1461,23 @@ export class PostgresPlaceRepository implements IPlaceRepository {
           );
         }
 
-        // 3. Archive duplicate place
+        // 3. Reassign video_places safely inside the same transaction
+        const videoResult = await this.reassignVideoPlacesWithClient(client, primaryId, dupId);
+        totalVideosReassigned += videoResult.reassigned;
+        totalVideoConflictsMerged += videoResult.mergedConflicts;
+
+        // 4. Archive duplicate place
         await client.query(
           `UPDATE places SET status = 'ARCHIVED', updated_by = $1, updated_at = NOW() WHERE id = $2`,
           [resolvedUserId, dupId]
         );
 
-        // 4. Audit log for archived duplicate
+        // 5. Audit log for archived duplicate
+        const videoNote =
+          videoResult.reassigned > 0 || videoResult.mergedConflicts > 0
+            ? ` Se reasignaron ${videoResult.reassigned} vinculaciones de video y se consolidaron ${videoResult.mergedConflicts} conflictos.`
+            : '';
+
         await client.query(
           `INSERT INTO place_audit_log (
             id, place_id, actor_type, admin_user_id, admin_name, action,
@@ -1315,20 +1486,25 @@ export class PostgresPlaceRepository implements IPlaceRepository {
           [
             `audit_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`,
             dupId,
-            isMergeSystem ? 'SYSTEM' : 'ADMIN',
+            actorType,
             resolvedUserId,
             resolvedAdminName,
             'ARCHIVE',
             JSON.stringify({ status: dup.status }),
             JSON.stringify({ status: 'ARCHIVED' }),
-            `Lugar archivado por fusión hacia el lugar principal "${primary.name}" (${primary.id}).`,
+            `Lugar archivado por fusión hacia el lugar principal "${primary.name}" (${primary.id}).${videoNote}`,
           ]
         );
 
         mergedCount++;
       }
 
-      // 5. Audit log for primary place
+      // 6. Audit log for primary place
+      const primaryVideoSummary =
+        totalVideosReassigned > 0 || totalVideoConflictsMerged > 0
+          ? ` Videos reasignados: ${totalVideosReassigned}; conflictos consolidados: ${totalVideoConflictsMerged}.`
+          : '';
+
       await client.query(
         `INSERT INTO place_audit_log (
           id, place_id, actor_type, admin_user_id, admin_name, action,
@@ -1337,24 +1513,30 @@ export class PostgresPlaceRepository implements IPlaceRepository {
         [
           `audit_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`,
           primaryId,
-          isMergeSystem ? 'SYSTEM' : 'ADMIN',
+          actorType,
           resolvedUserId,
           resolvedAdminName,
           'MERGE',
-          `Fusión atómica exitosa: se integraron ${mergedCount} lugares duplicados hacia "${primary.name}".`,
+          `Fusión atómica exitosa: se integraron ${mergedCount} lugares duplicados hacia "${primary.name}".${primaryVideoSummary}`,
         ]
       );
 
+      // Read updated primary within the same transaction before committing
+      const updatedPrimary = await this.getPlaceByIdWithClient(client, primaryId);
+
       await client.query('COMMIT');
 
-      const updatedPrimary = await this.getPlaceByIdAsync(primaryId);
       return {
         success: true,
         primaryPlace: updatedPrimary!,
         mergedCount,
       };
     } catch (err) {
-      await client.query('ROLLBACK');
+      try {
+        await client.query('ROLLBACK');
+      } catch {
+        // Preserve original transaction failure
+      }
       throw err;
     } finally {
       client.release();

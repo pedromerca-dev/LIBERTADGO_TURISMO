@@ -292,6 +292,7 @@ saveCreatorProfile(data: {
   listPublicCreators(): Promise<CreatorProfile[]>;
   listAllCreators(): Promise<CreatorProfile[]>;
   queryAdminCreators(filters?: AdminCreatorFilters): Promise<AdminCreatorsQueryResult>;
+  isAvatarUrlInUse(urlOrKey: string): Promise<boolean>;
 
 
   // Metrics & Engagement

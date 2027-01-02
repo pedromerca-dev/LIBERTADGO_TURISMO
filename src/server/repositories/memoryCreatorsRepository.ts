@@ -1246,6 +1246,22 @@ export class MemoryCreatorsRepository implements IAuthRepository, ICreatorsRepos
     };
   }
 
+  async isAvatarUrlInUse(urlOrKey: string): Promise<boolean> {
+    const needle = (urlOrKey || '').trim();
+    if (!needle) return false;
+    const isScopedKey = needle.startsWith('avatars/');
+    for (const profile of this.creatorProfiles.values()) {
+      const stored = (profile.avatarUrl || '').trim();
+      if (!stored) continue;
+      if (stored === needle) return true;
+      if (isScopedKey) {
+        const cleanStored = stored.split('?')[0].split('#')[0];
+        if (cleanStored.endsWith(`/${needle}`)) return true;
+      }
+    }
+    return false;
+  }
+
   async testConnection(): Promise<void> {
     // Memory adapter is always connected in development
     return Promise.resolve();

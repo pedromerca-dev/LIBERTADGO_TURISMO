@@ -36,12 +36,14 @@ import {
   deleteAvatar,
   uploadPlaceImage,
   deletePlaceImage,
+  resolveAvatarDeletionTarget,
   resolvePlaceImageDeletionTarget,
   getR2ConfigStatus,
   MAX_AVATAR_SIZE_BYTES,
   MAX_IMAGE_SIZE_BYTES,
   ALLOWED_MIME_TYPES,
 } from './services/storageService.ts';
+import { UPLOAD_RAW_LIMIT, UPLOAD_JSON_LIMIT } from './uploadBodyParser.ts';
 import { MergeDuplicatesSchema } from './placesSchemas.ts';
 import { placesRouter } from './adminPlacesRoutes.ts';
 
@@ -1644,55 +1646,148 @@ adminRouter.get('/storage/status', async (_req: Request, res: Response) => {
   }
 });
 
-adminRouter.post('/uploads/avatar', express.raw({ type: ['image/jpeg', 'image/png', 'image/webp', 'application/octet-stream'], limit: '6mb' }), express.json({ limit: '8mb' }), async (req: Request, res: Response) => {
-  try {
-    let fileBuffer: Buffer | null = null;
-    let filename = 'avatar.jpg';
-    let mimeType = 'image/jpeg';
-    if (Buffer.isBuffer(req.body) && req.body.length > 0) {
-      fileBuffer = req.body;
-      const rawFilename = req.headers['x-filename'] as string | undefined;
-      if (rawFilename) {
-        try { filename = decodeURIComponent(rawFilename); } catch { filename = rawFilename; }
-      }
-      mimeType = (req.headers['content-type'] as string) || 'image/jpeg';
-    } else if (req.body && typeof req.body.imageBase64 === 'string') {
-      const cleanBase64 = req.body.imageBase64.replace(/^data:image\/[a-zA-Z]+;base64,/, '');
-      fileBuffer = Buffer.from(cleanBase64, 'base64');
-      filename = req.body.filename || 'avatar.jpg';
-      mimeType = req.body.mimeType || 'image/jpeg';
-    }
-    if (!fileBuffer || fileBuffer.length === 0) {
-      res.status(400).json({ success: false, error: 'No se recibió ningún archivo de imagen para cargar' });
-      return;
-    }
-    const result = await uploadCreatorAvatar(fileBuffer, filename, mimeType);
-    res.status(201).json({ success: true, data: result, message: 'Fotografía de perfil de creador cargada exitosamente' });
-  } catch (err) {
-    console.error('[Admin Error] Error uploading creator avatar:', err);
-    res.status(400).json({ success: false, error: err instanceof Error ? err.message : 'Error al procesar la imagen' });
+const MAX_BASE64_PAYLOAD_LENGTH = Math.ceil((MAX_IMAGE_SIZE_BYTES * 4) / 3) + 128;
+const inFlightAvatarDeletions = new Set<string>();
+
+function decodeBase64ImageSafely(rawBase64: string): { buffer?: Buffer; error?: string; status?: number } {
+  const cleanBase64 = rawBase64.replace(/^data:image\/[a-zA-Z0-9+.-]+;base64,/, '').replace(/\s+/g, '');
+  if (!cleanBase64) {
+    return { error: 'No se recibió ningún archivo de imagen para cargar', status: 400 };
   }
-});
+  if (cleanBase64.length > MAX_BASE64_PAYLOAD_LENGTH) {
+    return {
+      error: 'La imagen codificada excede el tamaño máximo permitido de 5 MB',
+      status: 413,
+    };
+  }
+  if (!/^[A-Za-z0-9+/]+={0,2}$/.test(cleanBase64)) {
+    return { error: 'La cadena base64 de la imagen no es válida', status: 400 };
+  }
+  const buffer = Buffer.from(cleanBase64, 'base64');
+  if (buffer.length === 0) {
+    return { error: 'No se recibió ningún archivo de imagen para cargar', status: 400 };
+  }
+  if (buffer.length > MAX_IMAGE_SIZE_BYTES) {
+    return {
+      error: `El tamaño del archivo (${(buffer.length / (1024 * 1024)).toFixed(2)} MB) excede el límite máximo permitido de 5 MB`,
+      status: 413,
+    };
+  }
+  return { buffer };
+}
+
+adminRouter.post(
+  '/uploads/avatar',
+  express.raw({ type: ['image/jpeg', 'image/png', 'image/webp', 'application/octet-stream'], limit: UPLOAD_RAW_LIMIT }),
+  express.json({ limit: UPLOAD_JSON_LIMIT }),
+  async (req: Request, res: Response) => {
+    try {
+      let fileBuffer: Buffer | null = null;
+      let filename = 'avatar.jpg';
+      let mimeType = 'image/jpeg';
+
+      if (Buffer.isBuffer(req.body) && req.body.length > 0) {
+        fileBuffer = req.body;
+        const rawFilename = req.headers['x-filename'] as string | undefined;
+        if (rawFilename) {
+          try {
+            filename = decodeURIComponent(rawFilename);
+          } catch {
+            filename = rawFilename;
+          }
+        }
+        mimeType = (req.headers['content-type'] as string) || 'image/jpeg';
+      } else if (req.body && typeof req.body.imageBase64 === 'string') {
+        const decoded = decodeBase64ImageSafely(req.body.imageBase64);
+        if (decoded.error || !decoded.buffer) {
+          res.status(decoded.status || 400).json({ success: false, error: decoded.error });
+          return;
+        }
+        fileBuffer = decoded.buffer;
+        filename = typeof req.body.filename === 'string' ? req.body.filename : 'avatar.jpg';
+        mimeType = typeof req.body.mimeType === 'string' ? req.body.mimeType : 'image/jpeg';
+      }
+
+      if (!fileBuffer || fileBuffer.length === 0) {
+        res.status(400).json({ success: false, error: 'No se recibió ningún archivo de imagen para cargar' });
+        return;
+      }
+
+      if (fileBuffer.length > MAX_AVATAR_SIZE_BYTES) {
+        res.status(413).json({
+          success: false,
+          error: `El tamaño del archivo (${(fileBuffer.length / (1024 * 1024)).toFixed(2)} MB) excede el límite máximo permitido de 5 MB`,
+        });
+        return;
+      }
+
+      const result = await uploadCreatorAvatar(fileBuffer, filename, mimeType);
+      res.status(201).json({ success: true, data: result, message: 'Fotografía de perfil de creador cargada exitosamente' });
+    } catch (err) {
+      console.error('[Admin Error] Error uploading creator avatar:', err instanceof Error ? err.message : err);
+      res.status(400).json({ success: false, error: err instanceof Error ? err.message : 'Error al procesar la imagen' });
+    }
+  }
+);
 
 adminRouter.delete('/uploads/avatar', async (req: Request, res: Response) => {
-  const { url } = req.body;
-  if (!url || typeof url !== 'string') {
-    res.status(400).json({ success: false, error: 'URL requerida para eliminar la imagen' });
+  const rawUrl = typeof req.body?.url === 'string' ? req.body.url.trim() : '';
+  const rawKey = typeof req.body?.key === 'string' ? req.body.key.trim() : '';
+  const targetRef = rawKey || rawUrl;
+
+  if (!targetRef) {
+    res.status(400).json({ success: false, error: 'URL o clave de almacenamiento requerida para eliminar la imagen' });
     return;
   }
+
+  // Strictly enforce avatars/ prefix (rejects places/, external URLs, traversal, foreign origins, etc.)
+  const resolved = resolveAvatarDeletionTarget(targetRef);
+  if (!resolved) {
+    res.status(400).json({
+      success: false,
+      error: 'Solo se permite eliminar avatares pertenecientes al prefijo avatars/ del almacenamiento autorizado.',
+    });
+    return;
+  }
+
+  // Prevent concurrent delete/check race for the same avatar key
+  if (inFlightAvatarDeletions.has(resolved.key)) {
+    res.status(409).json({
+      success: false,
+      error: 'Ya existe una operación de eliminación en curso para este avatar.',
+    });
+    return;
+  }
+
+  inFlightAvatarDeletions.add(resolved.key);
   try {
-    const deleted = await deleteAvatar(url);
-    res.json({ success: true, deleted });
+    const creatorsRepo = getCreatorsRepository();
+    const checkCandidates = Array.from(new Set([resolved.key, rawUrl].filter(Boolean)));
+    for (const candidate of checkCandidates) {
+      const inUse = await creatorsRepo.isAvatarUrlInUse(candidate);
+      if (inUse) {
+        res.status(409).json({
+          success: false,
+          error: 'El avatar sigue asignado a uno o más perfiles de creadores y no puede eliminarse.',
+        });
+        return;
+      }
+    }
+
+    const deleted = await deleteAvatar(targetRef);
+    res.json({ success: true, deleted, key: resolved.key });
   } catch (err) {
-    console.error('[Admin Error] Error deleting avatar:', err);
+    console.error('[Admin Error] Error deleting avatar:', err instanceof Error ? err.message : err);
     res.status(500).json({ success: false, error: 'Error al eliminar imagen' });
+  } finally {
+    inFlightAvatarDeletions.delete(resolved.key);
   }
 });
 
 adminRouter.post(
   '/uploads/place-image',
-  express.raw({ type: ['image/jpeg', 'image/png', 'image/webp', 'application/octet-stream'], limit: '6mb' }),
-  express.json({ limit: '8mb' }),
+  express.raw({ type: ['image/jpeg', 'image/png', 'image/webp', 'application/octet-stream'], limit: UPLOAD_RAW_LIMIT }),
+  express.json({ limit: UPLOAD_JSON_LIMIT }),
   async (req: Request, res: Response) => {
     try {
       let fileBuffer: Buffer | null = null;
@@ -1711,8 +1806,12 @@ adminRouter.post(
         }
         mimeType = (req.headers['content-type'] as string) || 'image/jpeg';
       } else if (req.body && typeof req.body.imageBase64 === 'string') {
-        const cleanBase64 = req.body.imageBase64.replace(/^data:image\/[a-zA-Z0-9+.-]+;base64,/, '');
-        fileBuffer = Buffer.from(cleanBase64, 'base64');
+        const decoded = decodeBase64ImageSafely(req.body.imageBase64);
+        if (decoded.error || !decoded.buffer) {
+          res.status(decoded.status || 400).json({ success: false, error: decoded.error });
+          return;
+        }
+        fileBuffer = decoded.buffer;
         filename = typeof req.body.filename === 'string' ? req.body.filename : 'place.jpg';
         mimeType = typeof req.body.mimeType === 'string' ? req.body.mimeType : 'image/jpeg';
       }
@@ -1723,7 +1822,7 @@ adminRouter.post(
       }
 
       if (fileBuffer.length > MAX_IMAGE_SIZE_BYTES) {
-        res.status(400).json({
+        res.status(413).json({
           success: false,
           error: `El tamaño del archivo (${(fileBuffer.length / (1024 * 1024)).toFixed(2)} MB) excede el límite máximo permitido de 5 MB`,
         });

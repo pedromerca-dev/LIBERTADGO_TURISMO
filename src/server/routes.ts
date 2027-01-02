@@ -14,7 +14,9 @@ import {
   submissionRateLimiter,
   voteRateLimiter,
   itineraryRateLimiter,
+  itineraryMutationRateLimiter,
 } from './rateLimiter.ts';
+import { sanitizePublicVideos } from './videoSanitizer.ts';
 
 import { checkDatabaseHealth } from './repositories/index.ts';
 
@@ -178,21 +180,23 @@ apiRouter.get('/places/search', async (req: Request, res: Response) => {
   }
 });
 
-// GET /api/places/:id/videos - Approved videos associated with a specific place
+// GET /api/places/:id/videos - Approved videos associated with a specific published place
 apiRouter.get('/places/:id/videos', async (req: Request, res: Response) => {
   try {
     const place = await catalogRepository.getPlaceById(req.params.id);
-    if (!place) {
+    const placeStatus = (place as { status?: string } | undefined)?.status;
+    if (!place || (placeStatus && placeStatus !== 'PUBLISHED')) {
       res.status(404).json({ success: false, error: 'Lugar no encontrado en el catálogo de La Libertad' });
       return;
     }
     const { getCreatorsRepository } = await import('./repositories/index.ts');
     const repo = getCreatorsRepository();
     const videos = await repo.getVideosForPlace(req.params.id);
+    const sanitizedVideos = sanitizePublicVideos(videos, req);
     res.json({
       success: true,
-      data: videos,
-      total: videos.length,
+      data: sanitizedVideos,
+      total: sanitizedVideos.length,
       placeId: req.params.id,
     });
   } catch (err) {
@@ -315,6 +319,15 @@ apiRouter.get('/route', async (req: Request, res: Response) => {
   }
 });
 
+// Helper to extract guest itinerary capability token strictly from header
+function extractItineraryEditToken(req: Request): string | null {
+  const headerVal = req.headers['x-itinerary-token'];
+  if (typeof headerVal === 'string' && headerVal.trim().length > 0) {
+    return headerVal.trim();
+  }
+  return null;
+}
+
 // POST /api/itineraries
 apiRouter.post('/itineraries', itineraryRateLimiter, (req: Request, res: Response) => {
   const parseResult = CreateTripSchema.safeParse(req.body);
@@ -330,14 +343,20 @@ apiRouter.post('/itineraries', itineraryRateLimiter, (req: Request, res: Respons
     startDate,
     endDate,
     title,
+    ownerUserId: req.user?.userId || null,
   });
 
-  if (result.error || !result.itinerary) {
+  if (result.error || !result.itinerary || !result.editToken) {
     res.status(400).json({ success: false, error: result.error || 'Error al crear itinerario' });
     return;
   }
 
-  res.status(201).json({ success: true, data: result.itinerary });
+  res.setHeader('X-Itinerary-Token', result.editToken);
+  res.status(201).json({
+    success: true,
+    data: result.itinerary,
+    editToken: result.editToken,
+  });
 });
 
 // GET /api/itineraries/:id
@@ -351,7 +370,29 @@ apiRouter.get('/itineraries/:id', (req: Request, res: Response) => {
 });
 
 // POST /api/itineraries/:id/activities
-apiRouter.post('/itineraries/:id/activities', async (req: Request, res: Response) => {
+apiRouter.post('/itineraries/:id/activities', itineraryMutationRateLimiter, async (req: Request, res: Response) => {
+  const editToken = extractItineraryEditToken(req);
+  if (!req.user && !editToken) {
+    res.status(401).json({
+      success: false,
+      error: 'Se requiere autenticación o token de propietario (X-Itinerary-Token) para modificar este itinerario.',
+    });
+    return;
+  }
+
+  const authCheck = catalogRepository.authorizeItineraryMutation(req.params.id, {
+    userId: req.user?.userId,
+    userRole: req.user?.role,
+    editToken,
+  });
+  if (!authCheck.allowed) {
+    res.status(authCheck.status || 403).json({
+      success: false,
+      error: authCheck.error || 'No autorizado para modificar este itinerario',
+    });
+    return;
+  }
+
   const parseResult = AddActivitySchema.safeParse(req.body);
   if (!parseResult.success) {
     const errorMsg = parseResult.error.issues.map((e: { message: string }) => e.message).join(', ');
@@ -376,7 +417,29 @@ apiRouter.post('/itineraries/:id/activities', async (req: Request, res: Response
 });
 
 // DELETE /api/itineraries/:id/activities/:activityId
-apiRouter.delete('/itineraries/:id/activities/:activityId', (req: Request, res: Response) => {
+apiRouter.delete('/itineraries/:id/activities/:activityId', itineraryMutationRateLimiter, (req: Request, res: Response) => {
+  const editToken = extractItineraryEditToken(req);
+  if (!req.user && !editToken) {
+    res.status(401).json({
+      success: false,
+      error: 'Se requiere autenticación o token de propietario (X-Itinerary-Token) para modificar este itinerario.',
+    });
+    return;
+  }
+
+  const authCheck = catalogRepository.authorizeItineraryMutation(req.params.id, {
+    userId: req.user?.userId,
+    userRole: req.user?.role,
+    editToken,
+  });
+  if (!authCheck.allowed) {
+    res.status(authCheck.status || 403).json({
+      success: false,
+      error: authCheck.error || 'No autorizado para modificar este itinerario',
+    });
+    return;
+  }
+
   const success = catalogRepository.removeActivity(req.params.id, req.params.activityId);
   if (!success) {
     res.status(404).json({ success: false, error: 'Actividad o itinerario no encontrado' });

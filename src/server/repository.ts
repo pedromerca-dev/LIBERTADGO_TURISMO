@@ -1,3 +1,4 @@
+import crypto from 'crypto';
 import { INITIAL_PLACES } from '../data/initialPlaces.ts';
 import { INITIAL_CAMPAIGNS } from '../data/initialCampaigns.ts';
 import { Place, TripItinerary, TripActivity, LocalCampaign, CampaignSubmission } from '../types/catalog.ts';
@@ -13,9 +14,19 @@ import {
 const MAX_IN_MEMORY_ITINERARIES = 500;
 const MAX_IN_MEMORY_CAMPAIGNS = 200;
 
+interface ItineraryAuthRecord {
+  ownerUserId: string | null;
+  editTokenHash: Buffer;
+}
+
+function hashItineraryToken(token: string): Buffer {
+  return crypto.createHash('sha256').update(token).digest();
+}
+
 class CatalogRepository {
   private places: Map<string, Place> = new Map();
   private itineraries: Map<string, TripItinerary> = new Map();
+  private itineraryAuth: Map<string, ItineraryAuthRecord> = new Map();
   private campaigns: Map<string, LocalCampaign> = new Map();
   private submissionVotes: Map<string, Set<string>> = new Map();
 
@@ -73,7 +84,8 @@ class CatalogRepository {
     startDate?: string;
     endDate?: string;
     title?: string;
-  }): { itinerary?: TripItinerary; error?: string } {
+    ownerUserId?: string | null;
+  }): { itinerary?: TripItinerary; editToken?: string; error?: string } {
     if (!validateLocalityId(params.destinationId)) {
       return { error: 'El destino debe pertenecer a la región La Libertad, Perú' };
     }
@@ -88,8 +100,9 @@ class CatalogRepository {
       return { error: duration.error || 'Fechas de viaje inválidas' };
     }
 
-    const id = `trip_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`;
+    const id = `trip_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`;
     const title = params.title?.trim() || `Viaje a ${locality.name}`;
+    const editToken = crypto.randomBytes(32).toString('base64url');
 
     const newItinerary: TripItinerary = {
       id,
@@ -112,11 +125,52 @@ class CatalogRepository {
       const oldestKey = this.itineraries.keys().next().value;
       if (oldestKey) {
         this.itineraries.delete(oldestKey);
+        this.itineraryAuth.delete(oldestKey);
       }
     }
 
     this.itineraries.set(id, newItinerary);
-    return { itinerary: newItinerary };
+    this.itineraryAuth.set(id, {
+      ownerUserId: params.ownerUserId || null,
+      editTokenHash: hashItineraryToken(editToken),
+    });
+    return { itinerary: newItinerary, editToken };
+  }
+
+  public authorizeItineraryMutation(
+    itineraryId: string,
+    actor: { userId?: string | null; userRole?: string | null; editToken?: string | null }
+  ): { allowed: boolean; status?: 403 | 404; error?: string } {
+    if (!this.itineraries.has(itineraryId)) {
+      return { allowed: false, status: 404, error: 'Itinerario no encontrado' };
+    }
+
+    if (actor.userRole === 'ADMIN') {
+      return { allowed: true };
+    }
+
+    const auth = this.itineraryAuth.get(itineraryId);
+    if (!auth) {
+      return { allowed: false, status: 403, error: 'No tienes permiso para modificar este itinerario' };
+    }
+
+    // Authenticated owner check
+    if (auth.ownerUserId && actor.userId && actor.userId === auth.ownerUserId) {
+      return { allowed: true };
+    }
+
+    // Capability token check for guest itineraries (constant-time SHA-256 comparison)
+    if (actor.editToken && typeof actor.editToken === 'string' && actor.editToken.trim().length > 0) {
+      const providedHash = hashItineraryToken(actor.editToken.trim());
+      if (
+        providedHash.length === auth.editTokenHash.length &&
+        crypto.timingSafeEqual(providedHash, auth.editTokenHash)
+      ) {
+        return { allowed: true };
+      }
+    }
+
+    return { allowed: false, status: 403, error: 'No tienes permiso para modificar este itinerario' };
   }
 
   public getItineraryById(id: string): TripItinerary | undefined {

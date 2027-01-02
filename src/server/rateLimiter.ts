@@ -146,6 +146,16 @@ export const itineraryRateLimiter = createRateLimiter({
 });
 
 /**
+ * Itinerary Activity Mutation Limiter: 60 mutations per 10 minutes per user/IP
+ */
+export const itineraryMutationRateLimiter = createRateLimiter({
+  windowMs: 10 * 60 * 1000,
+  maxRequests: 60,
+  message: 'Límite de modificaciones de itinerario alcanzado. Espera unos minutos.',
+  keyGenerator: (req) => req.user?.userId || req.ip || 'anon_itinerary_mut',
+});
+
+/**
  * oEmbed Video Preview Limiter: 25 requests per minute per user/IP
  */
 export const oembedRateLimiter = createRateLimiter({
